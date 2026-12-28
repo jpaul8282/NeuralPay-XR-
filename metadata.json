@@ -1,0 +1,6 @@
+{
+  "name": "NeuralPay XR — Crypto & IBAN Payout Hub",
+  "description": "Spatial banking and neural trading payout terminal for low-fee cryptocurrency transactions and validated SEPA/SWIFT IBAN transfers.",
+  "requestFramePermissions": [],
+  "majorCapabilities": []
+}
