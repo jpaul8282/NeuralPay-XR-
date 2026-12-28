@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import type {MonteCarloResult} from './monteCarlo.ts';
 import type {AssetSymbol, Balances, FxRates} from './types.ts';
 
 const ASSET_COLORS: Record<Exclude<AssetSymbol, 'EUR'>, number> = {
@@ -50,6 +51,14 @@ export class RibbonChart3D {
   private activePoints: THREE.Vector3[] = [];
   private activeAsset: Exclude<AssetSymbol, 'EUR'> = 'BTC';
   private activeTimeframe: '24H' | '7D' | '30D' = '7D';
+  private activeMonteCarlo: MonteCarloResult | null = null;
+  private mcBacktestEnabled = false;
+  private activeMeta: Array<{
+    timeLabel: string;
+    isBacktest: boolean;
+    p10?: number;
+    p90?: number;
+  }> = [];
   private currentTheme: 'obsidian' | 'champagne' = 'obsidian';
   private activeColor = new THREE.Color(ASSET_COLORS.BTC);
   private alertHit = false;
@@ -304,14 +313,7 @@ export class RibbonChart3D {
     this.lastScrubIdx = -1;
   }
 
-  public setSeries(
-    asset: Exclude<AssetSymbol, 'EUR'>,
-    series: number[],
-    alertTargetEur?: number,
-    alertEnabled = false,
-    timeframe: '24H' | '7D' | '30D' = '7D',
-  ) {
-    // Clean up previous ribbon geometry/materials
+  private clearDynamicRibbon() {
     this.ribbonMeshGroup.children.slice().forEach((c) => {
       this.ribbonMeshGroup.remove(c);
     });
@@ -319,6 +321,17 @@ export class RibbonChart3D {
     this.dynamicMats.forEach((m) => m.dispose());
     this.dynamicGeos = [];
     this.dynamicMats = [];
+  }
+
+  public setSeries(
+    asset: Exclude<AssetSymbol, 'EUR'>,
+    series: number[],
+    alertTargetEur?: number,
+    alertEnabled = false,
+    timeframe: '24H' | '7D' | '30D' = '7D',
+  ) {
+    this.activeMonteCarlo = null;
+    this.clearDynamicRibbon();
 
     if (series.length < 2) return;
     this.activeSeries = [...series];
@@ -428,6 +441,208 @@ export class RibbonChart3D {
     this.dynamicMats.push(curtainMat);
   }
 
+  public setMonteCarloFan(mc: MonteCarloResult, showBacktest = true) {
+    this.clearDynamicRibbon();
+    if (mc.p50Series.length < 2) return;
+    this.activeMonteCarlo = mc;
+    this.mcBacktestEnabled = showBacktest && mc.backtestSeries.length >= 2;
+    this.lastScrubIdx = -1;
+
+    const goldHex = 0xd4af37;
+    const bullHex = 0x10b981;
+    const bearHex = 0xf43f5e;
+    const backtestHex = 0x38bdf8;
+    this.activeColor.setHex(goldHex);
+    const accentMat = this.accentBeam.material as THREE.MeshStandardMaterial;
+    accentMat.color.setHex(goldHex);
+    accentMat.emissive.setHex(goldHex);
+
+    const minVal = this.mcBacktestEnabled
+      ? Math.min(...mc.p10Series, ...mc.backtestSeries, mc.currentEur)
+      : Math.min(...mc.p10Series, mc.currentEur);
+    const maxVal = this.mcBacktestEnabled
+      ? Math.max(...mc.p90Series, ...mc.backtestSeries, mc.currentEur)
+      : Math.max(...mc.p90Series, mc.currentEur);
+    const span = Math.max(maxVal - minVal, mc.currentEur * 0.05, 1);
+    const baseY = -RIBBON_H * 0.5;
+    const splitFrac = this.mcBacktestEnabled ? 0.35 : 0;
+
+    const mapAtFrac = (frac: number, value: number, zOff: number): THREE.Vector3 => {
+      const x = -CHART_W * 0.45 + frac * RIBBON_W;
+      const normX = x / (CHART_W * 0.5);
+      const z = normX * normX * CURVE_DEPTH + 0.02 + zOff;
+      const yNorm = THREE.MathUtils.clamp((value - minVal) / span, 0, 1);
+      const y = baseY + 0.012 + yNorm * (RIBBON_H - 0.024);
+      return new THREE.Vector3(x, y, z);
+    };
+
+    const addCurveTube = (curve: THREE.CatmullRomCurve3, hex: number, radius: number) => {
+      const geo = new THREE.TubeGeometry(curve, 64, radius, 8, false);
+      const mat = new THREE.MeshStandardMaterial({
+        color: hex,
+        emissive: hex,
+        emissiveIntensity: 0.95,
+        roughness: 0.22,
+        metalness: 0.3,
+      });
+      const mesh = new THREE.Mesh(geo, mat);
+      mesh.renderOrder = 3;
+      this.ribbonMeshGroup.add(mesh);
+      this.dynamicGeos.push(geo);
+      this.dynamicMats.push(mat);
+    };
+
+    const unifiedSeries: number[] = [];
+    const unifiedPoints: THREE.Vector3[] = [];
+    const unifiedMeta: Array<{
+      timeLabel: string;
+      isBacktest: boolean;
+      p10?: number;
+      p90?: number;
+    }> = [];
+
+    if (this.mcBacktestEnabled) {
+      const bt = mc.backtestSeries;
+      const btPts: THREE.Vector3[] = [];
+      const btSpanDays = Math.min(mc.horizonDays, 180);
+      for (let i = 0; i < bt.length; i++) {
+        const frac = (i / (bt.length - 1)) * splitFrac;
+        const pt = mapAtFrac(frac, bt[i], 0.002);
+        btPts.push(pt);
+        if (i < bt.length - 1) {
+          const daysAgo = Math.round((1 - i / (bt.length - 1)) * btSpanDays);
+          unifiedSeries.push(bt[i]);
+          unifiedPoints.push(pt);
+          unifiedMeta.push({
+            timeLabel: `-${daysAgo}d`,
+            isBacktest: true,
+          });
+        }
+      }
+      const btCurve = new THREE.CatmullRomCurve3(btPts);
+      addCurveTube(btCurve, backtestHex, 0.0036);
+
+      // Vertical "Today" divider line between historical backtest and forecast fan
+      const splitX = -CHART_W * 0.45 + splitFrac * RIBBON_W;
+      const normSplit = splitX / (CHART_W * 0.5);
+      const splitZ = normSplit * normSplit * CURVE_DEPTH + 0.025;
+      const divGeo = new THREE.BufferGeometry().setFromPoints([
+        new THREE.Vector3(splitX, -RIBBON_H * 0.5, splitZ),
+        new THREE.Vector3(splitX, RIBBON_H * 0.5, splitZ),
+      ]);
+      const divMat = new THREE.LineBasicMaterial({
+        color: this.currentTheme === 'champagne' ? 0x6f6252 : 0xe2e8f0,
+        transparent: true,
+        opacity: 0.65,
+      });
+      const divLine = new THREE.Line(divGeo, divMat);
+      divLine.renderOrder = 4;
+      this.ribbonMeshGroup.add(divLine);
+      this.dynamicGeos.push(divGeo);
+      this.dynamicMats.push(divMat);
+    }
+
+    const count = mc.p50Series.length;
+    const pts10: THREE.Vector3[] = [];
+    const pts50: THREE.Vector3[] = [];
+    const pts90: THREE.Vector3[] = [];
+    for (let i = 0; i < count; i++) {
+      const localT = i / (count - 1);
+      const frac = splitFrac + localT * (1 - splitFrac);
+      const pt10 = mapAtFrac(frac, mc.p10Series[i], 0);
+      const pt50 = mapAtFrac(frac, mc.p50Series[i], 0.004);
+      const pt90 = mapAtFrac(frac, mc.p90Series[i], 0);
+      pts10.push(pt10);
+      pts50.push(pt50);
+      pts90.push(pt90);
+
+      const day = Math.round(localT * mc.horizonDays);
+      unifiedSeries.push(mc.p50Series[i]);
+      unifiedPoints.push(pt50);
+      unifiedMeta.push({
+        timeLabel: day === 0 ? 'Today' : `Day +${day}`,
+        isBacktest: false,
+        p10: mc.p10Series[i],
+        p90: mc.p90Series[i],
+      });
+    }
+
+    this.activeSeries = unifiedSeries;
+    this.activePoints = unifiedPoints;
+    this.activeMeta = unifiedMeta;
+
+    const curve10 = new THREE.CatmullRomCurve3(pts10);
+    const curve50 = new THREE.CatmullRomCurve3(pts50);
+    const curve90 = new THREE.CatmullRomCurve3(pts90);
+    this.activeCurve = curve50;
+
+    // Position the horizontal dashed reference line at the starting portfolio value
+    const yNormStart = THREE.MathUtils.clamp((mc.currentEur - minVal) / span, 0, 1);
+    this.alertGroup.position.y = baseY + 0.012 + yNormStart * (RIBBON_H - 0.024);
+    this.alertGroup.visible = true;
+    this.alertHit = mc.probProfitPct >= 50;
+    this.alertLineMat.color.setHex(0x94a3b8);
+    this.alertBeaconMat.color.setHex(goldHex);
+    this.alertBeaconMat.emissive.setHex(goldHex);
+
+    // 1. Translucent P10–P90 probability fan mesh
+    const segs = 48;
+    const verts = new Float32Array((segs + 1) * 2 * 3);
+    const colors = new Float32Array((segs + 1) * 2 * 3);
+    const indices: number[] = [];
+    const cBull = new THREE.Color(bullHex);
+    const cBear = new THREE.Color(bearHex);
+    for (let i = 0; i <= segs; i++) {
+      const t = i / segs;
+      const top = curve90.getPoint(t);
+      const bot = curve10.getPoint(t);
+      const vBase = i * 2 * 3;
+      verts[vBase] = top.x;
+      verts[vBase + 1] = top.y;
+      verts[vBase + 2] = top.z - 0.003;
+      verts[vBase + 3] = bot.x;
+      verts[vBase + 4] = bot.y;
+      verts[vBase + 5] = bot.z - 0.003;
+
+      colors[vBase] = cBull.r;
+      colors[vBase + 1] = cBull.g;
+      colors[vBase + 2] = cBull.b;
+      colors[vBase + 3] = cBear.r;
+      colors[vBase + 4] = cBear.g;
+      colors[vBase + 5] = cBear.b;
+
+      if (i < segs) {
+        const a = i * 2;
+        const b = a + 1;
+        const c = a + 2;
+        const d = a + 3;
+        indices.push(a, b, c, b, d, c);
+      }
+    }
+    const fanGeo = new THREE.BufferGeometry();
+    fanGeo.setAttribute('position', new THREE.BufferAttribute(verts, 3));
+    fanGeo.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+    fanGeo.setIndex(indices);
+    fanGeo.computeVertexNormals();
+    const fanMat = new THREE.MeshBasicMaterial({
+      vertexColors: true,
+      transparent: true,
+      opacity: this.currentTheme === 'champagne' ? 0.28 : 0.24,
+      side: THREE.DoubleSide,
+      depthWrite: false,
+    });
+    const fanMesh = new THREE.Mesh(fanGeo, fanMat);
+    fanMesh.renderOrder = 2;
+    this.ribbonMeshGroup.add(fanMesh);
+    this.dynamicGeos.push(fanGeo);
+    this.dynamicMats.push(fanMat);
+
+    // 2. Three percentile curves (P90 Bull, P50 Median, P10 Bear)
+    addCurveTube(curve90, bullHex, 0.0028);
+    addCurveTube(curve50, goldHex, 0.0044);
+    addCurveTube(curve10, bearHex, 0.0028);
+  }
+
   public setBalances(balances: Balances, rates: FxRates) {
     const eurVals = [
       balances.EUR * rates.EUR,
@@ -458,6 +673,9 @@ export class RibbonChart3D {
     price: number;
     pctFromStart: number;
     timeLabel: string;
+    isBacktest?: boolean;
+    p10?: number;
+    p90?: number;
   } | null {
     if (this.activeSeries.length < 2 || this.activePoints.length < 2) return null;
     this._localHit.copy(worldPoint);
@@ -468,22 +686,35 @@ export class RibbonChart3D {
     const idx = Math.round(t * (this.activeSeries.length - 1));
     const pt = this.activePoints[idx];
     const price = this.activeSeries[idx];
-    const base = this.activeSeries[0] || price;
-    const pct = base > 0 ? ((price - base) / base) * 100 : 0;
 
-    const totalHours =
-      this.activeTimeframe === '24H' ? 24 : this.activeTimeframe === '30D' ? 720 : 168;
-    const hoursAgo = Math.round((1 - idx / (this.activeSeries.length - 1)) * totalHours);
     let timeLabel = 'Now';
-    if (hoursAgo > 0) {
-      if (hoursAgo >= 48) {
-        const d = Math.floor(hoursAgo / 24);
-        const h = hoursAgo % 24;
-        timeLabel = h > 0 ? `-${d}d ${h}h` : `-${d}d`;
-      } else {
-        timeLabel = `-${hoursAgo}h`;
+    let isBacktest = false;
+    let p10: number | undefined;
+    let p90: number | undefined;
+    let base = this.activeSeries[0] || price;
+
+    if (this.activeMonteCarlo && this.activeMeta[idx]) {
+      const m = this.activeMeta[idx];
+      timeLabel = m.timeLabel;
+      isBacktest = m.isBacktest;
+      p10 = m.p10;
+      p90 = m.p90;
+      base = isBacktest ? this.activeMonteCarlo.backtestSeries[0] || price : this.activeMonteCarlo.currentEur || price;
+    } else {
+      const totalHours =
+        this.activeTimeframe === '24H' ? 24 : this.activeTimeframe === '30D' ? 720 : 168;
+      const hoursAgo = Math.round((1 - idx / (this.activeSeries.length - 1)) * totalHours);
+      if (hoursAgo > 0) {
+        if (hoursAgo >= 48) {
+          const d = Math.floor(hoursAgo / 24);
+          const h = hoursAgo % 24;
+          timeLabel = h > 0 ? `-${d}d ${h}h` : `-${d}d`;
+        } else {
+          timeLabel = `-${hoursAgo}h`;
+        }
       }
     }
+    const pct = base > 0 ? ((price - base) / base) * 100 : 0;
 
     this.scrubGroup.visible = true;
     const posAttr = this.scrubLineGeo.attributes.position as THREE.BufferAttribute;
@@ -497,13 +728,20 @@ export class RibbonChart3D {
 
     if (idx !== this.lastScrubIdx) {
       this.lastScrubIdx = idx;
-      this.drawTooltipCanvas(price, pct, timeLabel);
+      this.drawTooltipCanvas(price, pct, timeLabel, isBacktest, p10, p90);
     }
 
-    return {price, pctFromStart: pct, timeLabel};
+    return {price, pctFromStart: pct, timeLabel, isBacktest, p10, p90};
   }
 
-  private drawTooltipCanvas(price: number, pct: number, timeLabel: string) {
+  private drawTooltipCanvas(
+    price: number,
+    pct: number,
+    timeLabel: string,
+    isBacktest = false,
+    p10?: number,
+    p90?: number,
+  ) {
     const ctx = this.tooltipCtx;
     const w = this.tooltipCanvas.width;
     const h = this.tooltipCanvas.height;
@@ -511,7 +749,11 @@ export class RibbonChart3D {
 
     ctx.clearRect(0, 0, w, h);
     ctx.fillStyle = isLight ? 'rgba(255, 250, 240, 0.96)' : 'rgba(9, 15, 28, 0.95)';
-    ctx.strokeStyle = isLight ? '#9a6b16' : '#' + this.activeColor.getHexString();
+    ctx.strokeStyle = isBacktest
+      ? '#38bdf8'
+      : isLight
+        ? '#9a6b16'
+        : '#' + this.activeColor.getHexString();
     ctx.lineWidth = 4;
 
     ctx.beginPath();
@@ -519,26 +761,65 @@ export class RibbonChart3D {
     ctx.fill();
     ctx.stroke();
 
-    const priceStr =
-      this.activeAsset === 'USDC'
-        ? `€${price.toFixed(4)}`
-        : `€${Math.round(price).toLocaleString('en-US')}`;
     const sign = pct >= 0 ? '+' : '';
     const deltaColor = pct >= 0 ? (isLight ? '#047857' : '#10b981') : isLight ? '#b91c1c' : '#f87171';
 
-    ctx.fillStyle = isLight ? '#6f6252' : '#94a3b8';
-    ctx.font = 'bold 20px system-ui, -apple-system, sans-serif';
-    ctx.fillText(`${this.activeAsset}/EUR  ·  ${timeLabel}`, 20, 34);
+    if (this.activeMonteCarlo && isBacktest) {
+      ctx.fillStyle = '#38bdf8';
+      ctx.font = 'bold 18px system-ui, -apple-system, sans-serif';
+      ctx.fillText(`BACKTEST  ·  ${timeLabel}`, 18, 32);
 
-    ctx.fillStyle = isLight ? '#1f1b16' : '#f8fafc';
-    ctx.font = 'bold 34px system-ui, -apple-system, sans-serif';
-    ctx.fillText(priceStr, 20, 74);
+      ctx.fillStyle = isLight ? '#1f1b16' : '#f8fafc';
+      ctx.font = 'bold 30px system-ui, -apple-system, sans-serif';
+      ctx.fillText(`€${Math.round(price).toLocaleString('en-US')}`, 18, 70);
 
-    ctx.fillStyle = deltaColor;
-    ctx.font = 'bold 22px system-ui, -apple-system, sans-serif';
-    ctx.textAlign = 'right';
-    ctx.fillText(`${sign}${pct.toFixed(2)}%`, w - 20, 72);
-    ctx.textAlign = 'left';
+      ctx.fillStyle = deltaColor;
+      ctx.font = 'bold 21px system-ui, -apple-system, sans-serif';
+      ctx.textAlign = 'right';
+      ctx.fillText(`${sign}${pct.toFixed(1)}%`, w - 18, 68);
+      ctx.textAlign = 'left';
+    } else if (this.activeMonteCarlo && typeof p10 === 'number' && typeof p90 === 'number') {
+      ctx.fillStyle = isLight ? '#6f6252' : '#94a3b8';
+      ctx.font = 'bold 18px system-ui, -apple-system, sans-serif';
+      ctx.fillText(`MONTE CARLO  ·  ${timeLabel}`, 18, 30);
+
+      ctx.fillStyle = isLight ? '#1f1b16' : '#f8fafc';
+      ctx.font = 'bold 28px system-ui, -apple-system, sans-serif';
+      ctx.fillText(`€${Math.round(price).toLocaleString('en-US')}`, 18, 62);
+
+      ctx.fillStyle = deltaColor;
+      ctx.font = 'bold 20px system-ui, -apple-system, sans-serif';
+      ctx.textAlign = 'right';
+      ctx.fillText(`${sign}${pct.toFixed(1)}%`, w - 18, 60);
+      ctx.textAlign = 'left';
+
+      ctx.fillStyle = isLight ? '#6f6252' : '#cbd5e1';
+      ctx.font = 'bold 15px system-ui, -apple-system, sans-serif';
+      ctx.fillText(
+        `P10 €${Math.round(p10).toLocaleString('en-US')}   ·   P90 €${Math.round(p90).toLocaleString('en-US')}`,
+        18,
+        84,
+      );
+    } else {
+      const priceStr =
+        this.activeAsset === 'USDC'
+          ? `€${price.toFixed(4)}`
+          : `€${Math.round(price).toLocaleString('en-US')}`;
+
+      ctx.fillStyle = isLight ? '#6f6252' : '#94a3b8';
+      ctx.font = 'bold 20px system-ui, -apple-system, sans-serif';
+      ctx.fillText(`${this.activeAsset}/EUR  ·  ${timeLabel}`, 20, 34);
+
+      ctx.fillStyle = isLight ? '#1f1b16' : '#f8fafc';
+      ctx.font = 'bold 34px system-ui, -apple-system, sans-serif';
+      ctx.fillText(priceStr, 20, 74);
+
+      ctx.fillStyle = deltaColor;
+      ctx.font = 'bold 22px system-ui, -apple-system, sans-serif';
+      ctx.textAlign = 'right';
+      ctx.fillText(`${sign}${pct.toFixed(2)}%`, w - 20, 72);
+      ctx.textAlign = 'left';
+    }
 
     this.tooltipTex.needsUpdate = true;
   }

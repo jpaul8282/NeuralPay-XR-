@@ -5,6 +5,8 @@ const FALLBACK_RATES: FxRates = {
   USDC: 0.924,
   BTC: 88450,
   ETH: 3120,
+  eurToUsd: 1.09,
+  eurToGbp: 0.855,
   source: 'Reference Feed',
   updatedAt: Date.now(),
 };
@@ -132,26 +134,35 @@ export async function fetchLiveFxRates(): Promise<FxRates> {
   const timeout = window.setTimeout(() => controller.abort(), 5000);
   try {
     const res = await fetch(
-      'https://api.coingecko.com/api/v3/simple/price?ids=bitcoin,ethereum,usd-coin&vs_currencies=eur',
+      'https://api.coingecko.com/api/v3/simple/price?ids=bitcoin,ethereum,usd-coin&vs_currencies=eur,usd,gbp',
       {signal: controller.signal},
     );
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const data = (await res.json()) as {
       bitcoin?: {eur?: number};
       ethereum?: {eur?: number};
-      'usd-coin'?: {eur?: number};
+      'usd-coin'?: {eur?: number; usd?: number; gbp?: number};
     };
     const btc = Number(data.bitcoin?.eur);
     const eth = Number(data.ethereum?.eur);
     const usdc = Number(data['usd-coin']?.eur);
+    const usdcUsd = Number(data['usd-coin']?.usd) || 1;
+    const usdcGbp = Number(data['usd-coin']?.gbp);
     if (!Number.isFinite(btc) || !Number.isFinite(eth) || !Number.isFinite(usdc)) {
       throw new Error('Incomplete FX payload');
     }
+    const eurToUsd = usdc > 0 ? Number((usdcUsd / usdc).toFixed(4)) : FALLBACK_RATES.eurToUsd;
+    const eurToGbp =
+      usdc > 0 && Number.isFinite(usdcGbp) && usdcGbp > 0
+        ? Number((usdcGbp / usdc).toFixed(4))
+        : FALLBACK_RATES.eurToGbp;
     return {
       EUR: 1,
       BTC: btc,
       ETH: eth,
       USDC: usdc,
+      eurToUsd,
+      eurToGbp,
       source: 'CoinGecko Live',
       updatedAt: Date.now(),
     };
@@ -217,6 +228,8 @@ export function simulateMicroFxTick(current: FxRates, biasPct = 0.018): FxRates 
     BTC: Number((current.BTC * nudge(1.2)).toFixed(2)),
     ETH: Number((current.ETH * nudge(1.5)).toFixed(2)),
     USDC: Number((current.USDC * (1 + (Math.random() - 0.45) * 0.002)).toFixed(4)),
+    eurToUsd: Number((current.eurToUsd * (1 + (Math.random() - 0.5) * 0.003)).toFixed(4)),
+    eurToGbp: Number((current.eurToGbp * (1 + (Math.random() - 0.5) * 0.003)).toFixed(4)),
     source: current.source,
     updatedAt: Date.now(),
   };

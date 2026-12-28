@@ -5,9 +5,11 @@ import type {
   CryptoNetworkId,
   FeeTierConfig,
   FeeTierId,
+  FiatCurrency,
   FxRates,
   LayoutMode,
   LinkedWallet,
+  Locale,
   PayoutDestination,
   PriceAlertConfig,
   RailConfig,
@@ -17,6 +19,7 @@ import type {
   SweepRule,
   ThemeMode,
   TransferRecord,
+  TreasuryBalances,
 } from './types.ts';
 import {maskDestination} from './iban.ts';
 import {getCryptoNetwork} from './wallets.ts';
@@ -217,14 +220,22 @@ export function computeQuote(
 export interface PersistedState {
   liveMode: boolean;
   theme: ThemeMode;
+  locale: Locale;
   layoutMode: LayoutMode;
   chartTimeframe: ChartTimeframe;
   autoSweepMasterEnabled: boolean;
   dailyCapEur: number;
+  taxReserveEnabled: boolean;
+  taxReservePct: number;
+  taxReserveEur: number;
+  autoRebalanceEnabled: boolean;
+  autoRebalancePresetId: string;
+  lastAutoRebalanceAt?: number;
   pinHash?: string;
   pinSalt?: string;
   priceAlerts: Record<Exclude<AssetSymbol, 'EUR'>, PriceAlertConfig>;
   balances: Balances;
+  treasuryBalances: TreasuryBalances;
   destinations: PayoutDestination[];
   linkedWallets: LinkedWallet[];
   sweepRules: SweepRule[];
@@ -428,6 +439,26 @@ const DEFAULT_DESTINATIONS: PayoutDestination[] = [
     countryOrNetwork: 'France · SEPA',
     bic: 'AGRIFRPPXXX',
   },
+  {
+    id: 'dest-gb-iban',
+    label: 'London Treasury (GBP)',
+    type: 'iban',
+    address: 'GB29 NWBK 6016 1331 9268 19',
+    recipient: 'Thames Clearing Ltd',
+    defaultRail: 'swift_lowfee',
+    countryOrNetwork: 'UK · GBP IBAN',
+    bic: 'NWBKGB2LXXX',
+  },
+  {
+    id: 'dest-usd-iban',
+    label: 'Global USD Desk',
+    type: 'iban',
+    address: 'DE44 5001 0517 5407 3249 31',
+    recipient: 'Meridian USD Treasury',
+    defaultRail: 'swift_lowfee',
+    countryOrNetwork: 'INTL · USD IBAN',
+    bic: 'DEUTDEFFXXX',
+  },
 ];
 
 const DEFAULT_WALLETS: LinkedWallet[] = [
@@ -454,6 +485,11 @@ const DEFAULT_BALANCES: Balances = {
   USDC: 18420.0,
   BTC: 0.425,
   ETH: 4.85,
+};
+
+const DEFAULT_TREASURY_BALANCES: TreasuryBalances = {
+  USD: 8450.0,
+  GBP: 4200.0,
 };
 
 const DEFAULT_HISTORY: TransferRecord[] = [
@@ -502,16 +538,23 @@ export function loadState(): PersistedState {
   const defaultState = (): PersistedState => ({
     liveMode: false,
     theme: 'obsidian',
+    locale: 'en',
     layoutMode: 'deck',
     chartTimeframe: '7D',
     autoSweepMasterEnabled: true,
     dailyCapEur: 15000,
+    taxReserveEnabled: true,
+    taxReservePct: 21,
+    taxReserveEur: 2450,
+    autoRebalanceEnabled: false,
+    autoRebalancePresetId: REBALANCE_PRESETS[0].id,
     priceAlerts: {
       BTC: {...DEFAULT_PRICE_ALERTS.BTC},
       ETH: {...DEFAULT_PRICE_ALERTS.ETH},
       USDC: {...DEFAULT_PRICE_ALERTS.USDC},
     },
     balances: {...DEFAULT_BALANCES},
+    treasuryBalances: {...DEFAULT_TREASURY_BALANCES},
     destinations: DEFAULT_DESTINATIONS.map((d) => ({...d})),
     linkedWallets: DEFAULT_WALLETS.map((w) => ({...w})),
     sweepRules: DEFAULT_SWEEP_RULES.map((s) => ({...s})),
@@ -531,6 +574,7 @@ export function loadState(): PersistedState {
       autoTrigger: typeof r.autoTrigger === 'boolean' ? r.autoTrigger : true,
     }));
     const theme: ThemeMode = parsed.theme === 'champagne' ? 'champagne' : 'obsidian';
+    const locale: Locale = parsed.locale === 'nl' ? 'nl' : 'en';
     const layoutMode: LayoutMode = parsed.layoutMode === 'compact' ? 'compact' : 'deck';
     const chartTimeframe: ChartTimeframe =
       parsed.chartTimeframe === '24H' || parsed.chartTimeframe === '30D'
@@ -540,9 +584,18 @@ export function loadState(): PersistedState {
       typeof parsed.dailyCapEur === 'number' && Number.isFinite(parsed.dailyCapEur)
         ? Math.min(100000, Math.max(1000, parsed.dailyCapEur))
         : 15000;
+    const taxReservePct =
+      typeof parsed.taxReservePct === 'number' && Number.isFinite(parsed.taxReservePct)
+        ? Math.min(40, Math.max(5, parsed.taxReservePct))
+        : 21;
+    const taxReserveEur =
+      typeof parsed.taxReserveEur === 'number' && Number.isFinite(parsed.taxReserveEur)
+        ? Math.max(0, parsed.taxReserveEur)
+        : 2450;
     return {
       liveMode: Boolean(parsed.liveMode),
       theme,
+      locale,
       layoutMode,
       chartTimeframe,
       autoSweepMasterEnabled:
@@ -550,6 +603,19 @@ export function loadState(): PersistedState {
           ? parsed.autoSweepMasterEnabled
           : true,
       dailyCapEur,
+      taxReserveEnabled:
+        typeof parsed.taxReserveEnabled === 'boolean' ? parsed.taxReserveEnabled : true,
+      taxReservePct,
+      taxReserveEur,
+      autoRebalanceEnabled: Boolean(parsed.autoRebalanceEnabled),
+      autoRebalancePresetId:
+        typeof parsed.autoRebalancePresetId === 'string'
+          ? parsed.autoRebalancePresetId
+          : REBALANCE_PRESETS[0].id,
+      lastAutoRebalanceAt:
+        typeof parsed.lastAutoRebalanceAt === 'number'
+          ? parsed.lastAutoRebalanceAt
+          : undefined,
       pinHash: typeof parsed.pinHash === 'string' ? parsed.pinHash : undefined,
       pinSalt: typeof parsed.pinSalt === 'string' ? parsed.pinSalt : undefined,
       priceAlerts: {
@@ -562,6 +628,10 @@ export function loadState(): PersistedState {
         USDC: Number(parsed.balances?.USDC ?? DEFAULT_BALANCES.USDC),
         BTC: Number(parsed.balances?.BTC ?? DEFAULT_BALANCES.BTC),
         ETH: Number(parsed.balances?.ETH ?? DEFAULT_BALANCES.ETH),
+      },
+      treasuryBalances: {
+        USD: Number(parsed.treasuryBalances?.USD ?? DEFAULT_TREASURY_BALANCES.USD),
+        GBP: Number(parsed.treasuryBalances?.GBP ?? DEFAULT_TREASURY_BALANCES.GBP),
       },
       destinations:
         Array.isArray(parsed.destinations) && parsed.destinations.length > 0
@@ -600,10 +670,30 @@ export function totalBalanceEur(balances: Balances, rates: FxRates): number {
   );
 }
 
+export function totalTreasuryEur(
+  balances: Balances,
+  treasury: TreasuryBalances,
+  rates: FxRates,
+): number {
+  const usdEur = rates.eurToUsd > 0 ? treasury.USD / rates.eurToUsd : 0;
+  const gbpEur = rates.eurToGbp > 0 ? treasury.GBP / rates.eurToGbp : 0;
+  return totalBalanceEur(balances, rates) + usdEur + gbpEur;
+}
+
 export function formatEur(value: number): string {
   return new Intl.NumberFormat('en-IE', {
     style: 'currency',
     currency: 'EUR',
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  }).format(value);
+}
+
+export function formatFiat(value: number, currency: FiatCurrency): string {
+  const locale = currency === 'EUR' ? 'en-IE' : currency === 'GBP' ? 'en-GB' : 'en-US';
+  return new Intl.NumberFormat(locale, {
+    style: 'currency',
+    currency,
     minimumFractionDigits: 2,
     maximumFractionDigits: 2,
   }).format(value);

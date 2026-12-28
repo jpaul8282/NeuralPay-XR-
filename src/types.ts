@@ -15,6 +15,8 @@ export type ChartTimeframe = '24H' | '7D' | '30D';
 export type ThemeMode = 'obsidian' | 'champagne';
 export type LayoutMode = 'deck' | 'compact';
 export type ScheduleFrequency = 'weekly' | 'biweekly' | 'monthly';
+export type FiatCurrency = 'EUR' | 'USD' | 'GBP';
+export type Locale = 'en' | 'nl';
 
 export interface FeeTierIdMap {
   economy: string;
@@ -111,7 +113,9 @@ export interface TransferRecord {
     | 'Swapped'
     | 'Rebalanced'
     | 'Scheduled'
-    | 'Batch';
+    | 'Batch'
+    | 'TaxReserve';
+  targetCurrency?: FiatCurrency;
   refCode: string;
   feeTierLabel?: string;
   bic?: string;
@@ -196,6 +200,8 @@ export interface FxRates {
   USDC: number;
   BTC: number;
   ETH: number;
+  eurToUsd: number;
+  eurToGbp: number;
   source: 'CoinGecko Live' | 'Reference Feed';
   updatedAt: number;
 }
@@ -205,4 +211,9 @@ export interface Balances {
   USDC: number;
   BTC: number;
   ETH: number;
+}
+
+export interface TreasuryBalances {
+  USD: number;
+  GBP: number;
 }

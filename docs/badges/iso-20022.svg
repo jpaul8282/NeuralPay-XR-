@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="196" height="22" role="img" aria-label="ISO 20022: pain.001.001.03">
+  <rect width="196" height="22" rx="4" fill="#1e293b"/>
+  <rect x="76" width="120" height="22" rx="4" fill="#b48a28"/>
+  <rect x="76" width="6" height="22" fill="#b48a28"/>
+  <text x="38" y="15" fill="#f8fafc" font-family="Verdana,Geneva,sans-serif" font-size="11" text-anchor="middle" font-weight="600">ISO 20022</text>
+  <text x="136" y="15" fill="#ffffff" font-family="Verdana,Geneva,sans-serif" font-size="11" text-anchor="middle" font-weight="700">pain.001.001.03</text>
+</svg>

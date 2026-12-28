@@ -17,6 +17,13 @@ import {
   validateIban,
   type ValidationResult,
 } from './iban.ts';
+import {getStrings, type UiStrings} from './i18n.ts';
+import {
+  runMonteCarloSimulation,
+  type MonteCarloHorizonDays,
+  type MonteCarloIterations,
+  type MonteCarloResult,
+} from './monteCarlo.ts';
 import {NeuralVault} from './neuralVault.ts';
 import {
   fetchAssetSignal,
@@ -51,6 +58,7 @@ import {
   computeSwapQuote,
   formatAssetAmount,
   formatEur,
+  formatFiat,
   formatTimeAgo,
   getFeeTier,
   getRail,
@@ -58,6 +66,7 @@ import {
   makeRefCode,
   saveState,
   totalBalanceEur,
+  totalTreasuryEur,
   type PersistedState,
 } from './state.ts';
 import {applyXbTheme, getPalette, type ThemePalette} from './theme.ts';
@@ -66,6 +75,7 @@ import type {
   ChartTimeframe,
   CryptoNetworkId,
   FeeTierId,
+  FiatCurrency,
   FxRates,
   LedgerFilter,
   LinkedWallet,
@@ -88,12 +98,17 @@ const CHART_ASSETS: Array<Exclude<AssetSymbol, 'EUR'>> = ['BTC', 'ETH', 'USDC'];
 const TIMEFRAMES: ChartTimeframe[] = ['24H', '7D', '30D'];
 const SWAP_ASSETS: AssetSymbol[] = ['EUR', 'USDC', 'BTC', 'ETH'];
 const SCHEDULE_FREQS: ScheduleFrequency[] = ['weekly', 'biweekly', 'monthly'];
+const MC_HORIZONS: MonteCarloHorizonDays[] = [30, 90, 365];
+const MC_ITERATIONS: MonteCarloIterations[] = [250, 500, 1000];
 const VAULT_DEBTOR_IBAN = 'NL44BUNQ2025001122';
 const AUTO_SWEEP_COOLDOWN_MS = 30_000;
+const AUTO_REBALANCE_INTERVAL_MS = 60_000;
+const PAYOUT_CURRENCIES: FiatCurrency[] = ['EUR', 'USD', 'GBP'];
 
 type LeftTab = 'vault' | 'signals' | 'swap' | 'sweeps' | 'dest';
 type CompactTab = 'vault' | 'payout' | 'ledger';
 type SweepsSubTab = 'sweeps' | 'payroll';
+type SignalsSubTab = 'live' | 'montecarlo';
 
 interface PendingAuth {
   code: string;
@@ -122,6 +137,7 @@ class NeuralPayScene extends xb.Script {
   private activeNetworkId: CryptoNetworkId = 'base';
   private activeChartAsset: Exclude<AssetSymbol, 'EUR'> = 'BTC';
   private activeLedgerFilter: LedgerFilter = 'all';
+  private activePayoutCurrency: FiatCurrency = 'EUR';
   private leftTab: LeftTab = 'vault';
   private compactTab: CompactTab = 'payout';
   private sweepsSubTab: SweepsSubTab = 'sweeps';
@@ -199,8 +215,40 @@ class NeuralPayScene extends xb.Script {
   private pinClearBtn!: xb.UIButton;
   private pinSetupPanel!: xb.UIPanel;
   private pinSetupInput!: xb.UITextInput;
+  private langToggleBtn!: xb.UIButton;
+  private treasuryUsdText!: xb.UIText;
+  private treasuryGbpText!: xb.UIText;
+  private treasuryFxText!: xb.UIText;
+  private payoutCurrencyBtns: Record<FiatCurrency, xb.UIButton> =
+    {} as Record<FiatCurrency, xb.UIButton>;
 
-  // Signals tab refs
+  // Monte Carlo simulation state
+  private signalsSubTab: SignalsSubTab = 'live';
+  private mcHorizonDays: MonteCarloHorizonDays = 90;
+  private mcIterations: MonteCarloIterations = 500;
+  private mcVolScale = 1.0;
+  private mcShowBacktest = true;
+  private mcResult: MonteCarloResult | null = null;
+
+  // Signals & Monte Carlo tab refs
+  private signalsSubTabBtns: Record<SignalsSubTab, xb.UIButton> =
+    {} as Record<SignalsSubTab, xb.UIButton>;
+  private liveSignalsSubPanel!: xb.UIPanel;
+  private mcSubPanel!: xb.UIPanel;
+  private mcHorizonBtns: Record<MonteCarloHorizonDays, xb.UIButton> =
+    {} as Record<MonteCarloHorizonDays, xb.UIButton>;
+  private mcIterBtns: Record<MonteCarloIterations, xb.UIButton> =
+    {} as Record<MonteCarloIterations, xb.UIButton>;
+  private mcVolLabel!: xb.UIText;
+  private mcMedianText!: xb.UIText;
+  private mcReturnText!: xb.UIText;
+  private mcRangeText!: xb.UIText;
+  private mcVarText!: xb.UIText;
+  private mcProfitText!: xb.UIText;
+  private mcProfitBar!: xb.UIProgress;
+  private mcBacktestToggle!: xb.UIToggle;
+  private mcBacktestText!: xb.UIText;
+  private mcMetaText!: xb.UIText;
   private signalChipBtns: Record<Exclude<AssetSymbol, 'EUR'>, xb.UIButton> =
     {} as Record<Exclude<AssetSymbol, 'EUR'>, xb.UIButton>;
   private timeframeBtns: Record<ChartTimeframe, xb.UIButton> =
@@ -239,6 +287,12 @@ class NeuralPayScene extends xb.Script {
   private payrollListPanel!: xb.UIPanel;
   private payrollEditorPanel!: xb.UIPanel;
   private payrollStatusText!: xb.UIText;
+  private taxReserveToggle!: xb.UIToggle;
+  private taxReservePctLabel!: xb.UIText;
+  private taxReserveText!: xb.UIText;
+  private autoRebalanceToggle!: xb.UIToggle;
+  private autoRebalancePresetBtn!: xb.UIButton;
+  private autoRebalanceStatusText!: xb.UIText;
 
   // Dest tab refs
   private walletsListPanel!: xb.UIPanel;
@@ -307,11 +361,16 @@ class NeuralPayScene extends xb.Script {
   private timestampTimer = 0;
   private fxPollTimer = 0;
   private scheduleTimer = 0;
+  private autoRebalanceTimer = 0;
   private statusBanner = 'Ready · ISO 13616 check active. Simulated local settlement.';
   private statusBannerColor = '';
 
   private get p(): ThemePalette {
     return getPalette(this.state.theme);
+  }
+
+  private get t(): UiStrings {
+    return getStrings(this.state.locale);
   }
 
   init() {
@@ -452,9 +511,12 @@ class NeuralPayScene extends xb.Script {
     this.syncRailUI(false);
     this.setLeftTab(this.leftTab);
     this.setSweepsSubTab(this.sweepsSubTab);
+    this.setSignalsSubTab(this.signalsSubTab, false);
     this.refreshValidation();
     this.refreshBalances();
     this.refreshSecurityUI();
+    this.refreshTreasuryAndAutomationUI();
+    this.refreshPayoutCurrencyUI();
     this.refreshQuote();
     this.refreshSwapUI();
     this.syncSignalsAndChart();
@@ -475,7 +537,7 @@ class NeuralPayScene extends xb.Script {
 
   private applyLayoutMode() {
     const isCompact = this.state.layoutMode === 'compact';
-    this.layoutToggleBtn.label = isCompact ? 'Deck View' : 'Compact';
+    this.layoutToggleBtn.label = isCompact ? this.t.deckView : this.t.compact;
     this.compactNavCard.visible = isCompact;
 
     if (isCompact) {
@@ -1010,6 +1072,88 @@ class NeuralPayScene extends xb.Script {
     });
     this.pinSetupPanel.visible = this.pinSetupOpen;
 
+    this.treasuryUsdText = new xb.UIText({
+      text: formatFiat(this.state.treasuryBalances.USD, 'USD'),
+      style: {fontSize: 12, fontWeight: 'bold', color: p.cyan},
+    });
+    this.treasuryGbpText = new xb.UIText({
+      text: formatFiat(this.state.treasuryBalances.GBP, 'GBP'),
+      style: {fontSize: 12, fontWeight: 'bold', color: p.indigo},
+    });
+    this.treasuryFxText = new xb.UIText({
+      text: `1€ = $${this.rates.eurToUsd.toFixed(2)} · £${this.rates.eurToGbp.toFixed(2)}`,
+      style: {fontSize: 9, color: p.textMuted},
+    });
+
+    const treasuryBox = new xb.UIPanel({
+      style: {
+        width: '100%',
+        flexDirection: 'column',
+        gap: 4,
+        padding: 8,
+        borderRadius: 10,
+        backgroundColor: p.panelBg,
+        borderWidth: 1,
+        borderColor: p.cyan,
+      },
+      children: [
+        new xb.UIPanel({
+          style: {width: '100%', flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center'},
+          children: [
+            new xb.UIText({
+              text: this.t.multiCurrencyTreasury,
+              style: {fontSize: 9, fontWeight: 'bold', color: p.cyan},
+            }),
+            this.treasuryFxText,
+          ],
+        }),
+        new xb.UIPanel({
+          style: {width: '100%', flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', gap: 6},
+          children: [
+            new xb.UIPanel({
+              style: {flexGrow: 1, flexDirection: 'row', justifyContent: 'space-between', paddingLeft: 7, paddingRight: 7, paddingTop: 4, paddingBottom: 4, borderRadius: 7, backgroundColor: p.panelInset},
+              children: [
+                new xb.UIText({text: 'USD', style: {fontSize: 10, color: p.textSecondary}}),
+                this.treasuryUsdText,
+              ],
+            }),
+            new xb.UIPanel({
+              style: {flexGrow: 1, flexDirection: 'row', justifyContent: 'space-between', paddingLeft: 7, paddingRight: 7, paddingTop: 4, paddingBottom: 4, borderRadius: 7, backgroundColor: p.panelInset},
+              children: [
+                new xb.UIText({text: 'GBP', style: {fontSize: 10, color: p.textSecondary}}),
+                this.treasuryGbpText,
+              ],
+            }),
+          ],
+        }),
+        new xb.UIPanel({
+          style: {width: '100%', flexDirection: 'row', gap: 4},
+          children: [
+            new xb.UIButton({
+              label: '+€500→USD',
+              style: {flexGrow: 1, fontSize: 9, fontWeight: 'bold', paddingTop: 4, paddingBottom: 4, borderRadius: 7, backgroundColor: p.cyanSoft, color: p.cyan},
+              onClick: () => this.convertTreasury('eur_to_usd'),
+            }),
+            new xb.UIButton({
+              label: '+€500→GBP',
+              style: {flexGrow: 1, fontSize: 9, fontWeight: 'bold', paddingTop: 4, paddingBottom: 4, borderRadius: 7, backgroundColor: p.indigoSoft, color: p.indigo},
+              onClick: () => this.convertTreasury('eur_to_gbp'),
+            }),
+            new xb.UIButton({
+              label: 'USD→€',
+              style: {fontSize: 9, paddingLeft: 6, paddingRight: 6, paddingTop: 4, paddingBottom: 4, borderRadius: 7, backgroundColor: p.panelInset, color: p.textSecondary},
+              onClick: () => this.convertTreasury('usd_to_eur'),
+            }),
+            new xb.UIButton({
+              label: 'GBP→€',
+              style: {fontSize: 9, paddingLeft: 6, paddingRight: 6, paddingTop: 4, paddingBottom: 4, borderRadius: 7, backgroundColor: p.panelInset, color: p.textSecondary},
+              onClick: () => this.convertTreasury('gbp_to_eur'),
+            }),
+          ],
+        }),
+      ],
+    });
+
     this.vaultPanel = new xb.UIPanel({
       style: {width: '100%', flexDirection: 'column', gap: 7},
       children: [
@@ -1026,13 +1170,14 @@ class NeuralPayScene extends xb.Script {
           },
           children: [
             new xb.UIText({
-              text: 'TOTAL LIQUIDITY (EUR EQ.)',
+              text: this.t.totalLiquidity,
               style: {fontSize: 10, color: p.gold, fontWeight: 'bold'},
             }),
             this.totalBalanceText,
           ],
         }),
         ...assetRows,
+        treasuryBox,
         new xb.UIPanel({
           style: {
             width: '100%',
@@ -1049,7 +1194,7 @@ class NeuralPayScene extends xb.Script {
               style: {width: '100%', flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center'},
               children: [
                 new xb.UIText({
-                  text: 'DAILY TRANSFER CAP',
+                  text: this.t.dailyCap,
                   style: {fontSize: 9, fontWeight: 'bold', color: p.textMuted},
                 }),
                 this.dailyCapText,
@@ -1075,7 +1220,7 @@ class NeuralPayScene extends xb.Script {
           style: {width: '100%', flexDirection: 'row', gap: 6, marginTop: 1},
           children: [
             new xb.UIButton({
-              label: 'Signals',
+              label: this.t.tabSignals,
               icon: 'show_chart',
               style: {
                 flexGrow: 1,
@@ -1092,7 +1237,7 @@ class NeuralPayScene extends xb.Script {
               },
             }),
             new xb.UIButton({
-              label: 'Swap',
+              label: this.t.tabSwap,
               icon: 'swap_horiz',
               style: {
                 flexGrow: 1,
@@ -1109,7 +1254,7 @@ class NeuralPayScene extends xb.Script {
               },
             }),
             new xb.UIButton({
-              label: 'Sweeps',
+              label: this.t.tabSweeps,
               icon: 'autorenew',
               style: {
                 flexGrow: 1,
@@ -1271,7 +1416,31 @@ class NeuralPayScene extends xb.Script {
       });
     });
 
-    this.signalsPanel = new xb.UIPanel({
+    const makeSignalsSubBtn = (label: string, tab: SignalsSubTab) => {
+      const btn = new xb.UIButton({
+        label,
+        style: {
+          flexGrow: 1,
+          fontSize: 10,
+          fontWeight: 'bold',
+          paddingTop: 5,
+          paddingBottom: 5,
+          borderRadius: 8,
+          backgroundColor: p.panelBg,
+          color: p.textSecondary,
+          borderWidth: 1,
+          borderColor: p.panelBorder,
+        },
+        onClick: () => {
+          soundFx.playTick(680);
+          this.setSignalsSubTab(tab, true);
+        },
+      });
+      this.signalsSubTabBtns[tab] = btn;
+      return btn;
+    };
+
+    this.liveSignalsSubPanel = new xb.UIPanel({
       style: {width: '100%', flexDirection: 'column', gap: 7},
       children: [
         signalChipRow,
@@ -1337,6 +1506,227 @@ class NeuralPayScene extends xb.Script {
             ...allocRows,
           ],
         }),
+      ],
+    });
+
+    const mcHorizonRow = new xb.UIPanel({
+      style: {width: '100%', flexDirection: 'row', gap: 5},
+      children: MC_HORIZONS.map((days) => {
+        const label = days === 365 ? '1Y' : `${days}D`;
+        const btn = new xb.UIButton({
+          label,
+          style: {
+            flexGrow: 1,
+            fontSize: 10,
+            fontWeight: 'bold',
+            paddingTop: 5,
+            paddingBottom: 5,
+            borderRadius: 7,
+            backgroundColor: p.panelBg,
+            color: p.textSecondary,
+          },
+          onClick: () => {
+            this.mcHorizonDays = days;
+            soundFx.playTick(700);
+            this.runMonteCarlo(true);
+          },
+        });
+        this.mcHorizonBtns[days] = btn;
+        return btn;
+      }),
+    });
+
+    const mcIterRow = new xb.UIPanel({
+      style: {width: '100%', flexDirection: 'row', gap: 5},
+      children: MC_ITERATIONS.map((iters) => {
+        const label = iters === 1000 ? '1K paths' : `${iters} paths`;
+        const btn = new xb.UIButton({
+          label,
+          style: {
+            flexGrow: 1,
+            fontSize: 9,
+            fontWeight: 'bold',
+            paddingTop: 4,
+            paddingBottom: 4,
+            borderRadius: 7,
+            backgroundColor: p.panelInset,
+            color: p.textMuted,
+            borderWidth: 1,
+            borderColor: p.panelBorder,
+          },
+          onClick: () => {
+            this.mcIterations = iters;
+            soundFx.playTick(660);
+            this.runMonteCarlo(true);
+          },
+        });
+        this.mcIterBtns[iters] = btn;
+        return btn;
+      }),
+    });
+
+    this.mcVolLabel = new xb.UIText({
+      text: `Volatility Stress: ${this.mcVolScale.toFixed(1)}×`,
+      style: {fontSize: 10, fontWeight: 'bold', color: p.gold},
+    });
+    const mcVolSlider = new xb.UISlider({
+      ariaLabel: 'Monte Carlo volatility multiplier',
+      min: 0.5,
+      max: 2.0,
+      step: 0.1,
+      value: this.mcVolScale,
+      style: {width: '100%', height: 22},
+      onInput: (val) => {
+        this.mcVolScale = Number(val.toFixed(1));
+        this.mcVolLabel.text = `Volatility Stress: ${this.mcVolScale.toFixed(1)}×`;
+      },
+      onChange: (val) => {
+        this.mcVolScale = Number(val.toFixed(1));
+        soundFx.playTick(600);
+        this.runMonteCarlo(false);
+      },
+    });
+
+    this.mcMedianText = new xb.UIText({
+      text: '€--',
+      style: {fontSize: 20, fontWeight: 'bold', color: p.textPrimary},
+    });
+    this.mcReturnText = new xb.UIText({
+      text: '+0.0%',
+      style: {fontSize: 11, fontWeight: 'bold', color: p.emerald},
+    });
+    this.mcRangeText = new xb.UIText({
+      text: 'P10 €--  ·  P90 €--',
+      style: {fontSize: 10, color: p.textSecondary},
+    });
+    this.mcVarText = new xb.UIText({
+      text: '95% VaR €--  ·  CVaR €--',
+      style: {fontSize: 10, color: p.red},
+    });
+    this.mcProfitText = new xb.UIText({
+      text: 'Prob. of Profit: --%',
+      style: {fontSize: 10, fontWeight: 'bold', color: p.emerald},
+    });
+    this.mcProfitBar = new xb.UIProgress({
+      ariaLabel: 'Probability of positive return',
+      min: 0,
+      max: 1,
+      value: 0.5,
+      style: {width: '100%', height: 6},
+    });
+    this.mcBacktestToggle = new xb.UIToggle({
+      ariaLabel: 'Overlay historical backtest',
+      checked: this.mcShowBacktest,
+      style: {':checked': {backgroundColor: p.cyan, color: '#ffffff'}},
+      onChange: (checked) => {
+        this.mcShowBacktest = checked;
+        soundFx.playTick(checked ? 720 : 540);
+        this.applyMonteCarloToChart();
+      },
+    });
+    this.mcBacktestText = new xb.UIText({
+      text: 'Backtest: --% · Max DD --%',
+      style: {fontSize: 9, fontWeight: 'bold', color: p.cyan},
+    });
+    this.mcMetaText = new xb.UIText({
+      text: 'Correlated GBM model (EUR · USDC · BTC · ETH)',
+      style: {fontSize: 9, color: p.textMuted},
+    });
+
+    this.mcSubPanel = new xb.UIPanel({
+      style: {width: '100%', flexDirection: 'column', gap: 6},
+      children: [
+        mcHorizonRow,
+        mcIterRow,
+        new xb.UIPanel({
+          style: {
+            width: '100%',
+            flexDirection: 'column',
+            gap: 3,
+            padding: 8,
+            borderRadius: 10,
+            backgroundColor: p.panelBg,
+            borderWidth: 1,
+            borderColor: p.panelBorder,
+          },
+          children: [
+            this.mcVolLabel,
+            mcVolSlider,
+            new xb.UIPanel({style: {width: '100%', height: 1, backgroundColor: p.divider}}),
+            new xb.UIPanel({
+              style: {width: '100%', flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center'},
+              children: [
+                new xb.UIText({
+                  text: this.t.backtestOverlay,
+                  style: {fontSize: 10, fontWeight: 'bold', color: p.cyan},
+                }),
+                this.mcBacktestToggle,
+              ],
+            }),
+          ],
+        }),
+        new xb.UIPanel({
+          style: {
+            width: '100%',
+            flexDirection: 'column',
+            gap: 4,
+            padding: 9,
+            borderRadius: 11,
+            backgroundColor: p.panelInset,
+            borderWidth: 1,
+            borderColor: p.gold,
+          },
+          children: [
+            new xb.UIText({
+              text: 'MEDIAN PROJECTED VALUE (P50)',
+              style: {fontSize: 9, fontWeight: 'bold', color: p.gold},
+            }),
+            new xb.UIPanel({
+              style: {width: '100%', flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center'},
+              children: [this.mcMedianText, this.mcReturnText],
+            }),
+            this.mcRangeText,
+            this.mcVarText,
+            new xb.UIPanel({style: {width: '100%', height: 1, backgroundColor: p.divider}}),
+            this.mcProfitText,
+            this.mcProfitBar,
+            this.mcBacktestText,
+            this.mcMetaText,
+          ],
+        }),
+        new xb.UIButton({
+          label: this.t.runMonteCarlo,
+          icon: 'casino',
+          style: {
+            width: '100%',
+            fontSize: 12,
+            fontWeight: 'bold',
+            paddingTop: 7,
+            paddingBottom: 7,
+            borderRadius: 9,
+            backgroundColor: p.gold,
+            color: p.inverseText,
+          },
+          onClick: () => {
+            this.runMonteCarlo(true);
+            this.vault.triggerSettlementBurst(this.p.gold);
+          },
+        }),
+      ],
+    });
+
+    this.signalsPanel = new xb.UIPanel({
+      style: {width: '100%', flexDirection: 'column', gap: 7},
+      children: [
+        new xb.UIPanel({
+          style: {width: '100%', flexDirection: 'row', gap: 5},
+          children: [
+            makeSignalsSubBtn(this.t.liveSignals, 'live'),
+            makeSignalsSubBtn(this.t.monteCarlo, 'montecarlo'),
+          ],
+        }),
+        this.liveSignalsSubPanel,
+        this.mcSubPanel,
       ],
     });
 
@@ -1726,6 +2116,149 @@ class NeuralPayScene extends xb.Script {
       style: {fontSize: 10, color: p.textMuted},
     });
 
+    this.autoRebalanceToggle = new xb.UIToggle({
+      ariaLabel: 'Enable scheduled auto-rebalance',
+      checked: this.state.autoRebalanceEnabled,
+      style: {':checked': {backgroundColor: p.gold, color: p.inverseText}},
+      onChange: (checked) => {
+        this.state.autoRebalanceEnabled = checked;
+        saveState(this.state);
+        soundFx.playTick(checked ? 720 : 500);
+        this.refreshTreasuryAndAutomationUI();
+      },
+    });
+    this.autoRebalancePresetBtn = new xb.UIButton({
+      label:
+        (REBALANCE_PRESETS.find((r) => r.id === this.state.autoRebalancePresetId) ??
+          REBALANCE_PRESETS[0]
+        ).label,
+      style: {
+        flexGrow: 1,
+        fontSize: 9,
+        fontWeight: 'bold',
+        paddingTop: 4,
+        paddingBottom: 4,
+        borderRadius: 7,
+        backgroundColor: p.panelInset,
+        color: p.gold,
+        borderWidth: 1,
+        borderColor: p.gold,
+      },
+      onClick: () => {
+        const idx = REBALANCE_PRESETS.findIndex((r) => r.id === this.state.autoRebalancePresetId);
+        const next = REBALANCE_PRESETS[(idx + 1) % REBALANCE_PRESETS.length];
+        this.state.autoRebalancePresetId = next.id;
+        saveState(this.state);
+        soundFx.playTick(660);
+        this.refreshTreasuryAndAutomationUI();
+      },
+    });
+    this.autoRebalanceStatusText = new xb.UIText({
+      text: 'Auto-rebalance off',
+      style: {fontSize: 9, color: p.textMuted},
+    });
+
+    this.taxReserveToggle = new xb.UIToggle({
+      ariaLabel: 'Auto-split tax reserve',
+      checked: this.state.taxReserveEnabled,
+      style: {':checked': {backgroundColor: p.emerald, color: '#ffffff'}},
+      onChange: (checked) => {
+        this.state.taxReserveEnabled = checked;
+        saveState(this.state);
+        soundFx.playTick(checked ? 700 : 520);
+        this.refreshTreasuryAndAutomationUI();
+      },
+    });
+    this.taxReservePctLabel = new xb.UIText({
+      text: `Tax Split: ${this.state.taxReservePct}%`,
+      style: {fontSize: 9, fontWeight: 'bold', color: p.gold},
+    });
+    this.taxReserveText = new xb.UIText({
+      text: `Reserved: ${formatEur(this.state.taxReserveEur)}`,
+      style: {fontSize: 11, fontWeight: 'bold', color: p.emerald},
+    });
+
+    const taxPctSlider = new xb.UISlider({
+      ariaLabel: 'Tax reserve percentage',
+      min: 5,
+      max: 40,
+      step: 1,
+      value: this.state.taxReservePct,
+      style: {width: '100%', height: 20},
+      onInput: (v) => {
+        this.state.taxReservePct = Math.round(v);
+        this.taxReservePctLabel.text = `Tax Split: ${this.state.taxReservePct}%`;
+      },
+      onChange: (v) => {
+        this.state.taxReservePct = Math.round(v);
+        saveState(this.state);
+        soundFx.playTick(600);
+        this.refreshTreasuryAndAutomationUI();
+      },
+    });
+
+    const automationBox = new xb.UIPanel({
+      style: {
+        width: '100%',
+        flexDirection: 'column',
+        gap: 5,
+        padding: 8,
+        borderRadius: 10,
+        backgroundColor: p.panelBg,
+        borderWidth: 1,
+        borderColor: p.gold,
+      },
+      children: [
+        new xb.UIPanel({
+          style: {width: '100%', flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center'},
+          children: [
+            new xb.UIText({text: this.t.autoRebalance, style: {fontSize: 9, fontWeight: 'bold', color: p.gold}}),
+            this.autoRebalanceToggle,
+          ],
+        }),
+        new xb.UIPanel({
+          style: {width: '100%', flexDirection: 'row', gap: 4},
+          children: [
+            this.autoRebalancePresetBtn,
+            new xb.UIButton({
+              label: this.t.runRebalanceNow,
+              style: {fontSize: 9, fontWeight: 'bold', paddingLeft: 7, paddingRight: 7, paddingTop: 4, paddingBottom: 4, borderRadius: 7, backgroundColor: p.goldSoft, color: p.gold},
+              onClick: () => this.runScheduledAutoRebalance(true),
+            }),
+          ],
+        }),
+        this.autoRebalanceStatusText,
+        new xb.UIPanel({style: {width: '100%', height: 1, backgroundColor: p.divider}}),
+        new xb.UIPanel({
+          style: {width: '100%', flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center'},
+          children: [
+            new xb.UIText({text: this.t.taxReserve, style: {fontSize: 9, fontWeight: 'bold', color: p.emerald}}),
+            this.taxReserveToggle,
+          ],
+        }),
+        new xb.UIPanel({
+          style: {width: '100%', flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center'},
+          children: [this.taxReserveText, this.taxReservePctLabel],
+        }),
+        taxPctSlider,
+        new xb.UIPanel({
+          style: {width: '100%', flexDirection: 'row', gap: 4},
+          children: [
+            new xb.UIButton({
+              label: this.t.splitFromEur,
+              style: {flexGrow: 1, fontSize: 9, fontWeight: 'bold', paddingTop: 4, paddingBottom: 4, borderRadius: 7, backgroundColor: p.emeraldSoft, color: p.emerald},
+              onClick: () => this.splitTaxReserve(1000),
+            }),
+            new xb.UIButton({
+              label: this.t.release,
+              style: {fontSize: 9, paddingLeft: 8, paddingRight: 8, paddingTop: 4, paddingBottom: 4, borderRadius: 7, backgroundColor: p.panelInset, color: p.textSecondary},
+              onClick: () => this.releaseTaxReserve(),
+            }),
+          ],
+        }),
+      ],
+    });
+
     this.payrollSubPanel = new xb.UIPanel({
       style: {width: '100%', flexDirection: 'column', gap: 6},
       children: [
@@ -1733,7 +2266,7 @@ class NeuralPayScene extends xb.Script {
           style: {width: '100%', flexDirection: 'row', gap: 5},
           children: [
             new xb.UIButton({
-              label: '+ Add Schedule',
+              label: this.t.addSchedule,
               icon: 'add',
               style: {
                 flexGrow: 1,
@@ -1752,7 +2285,7 @@ class NeuralPayScene extends xb.Script {
               },
             }),
             new xb.UIButton({
-              label: 'Run Due Now',
+              label: this.t.runDueNow,
               icon: 'schedule_send',
               style: {
                 flexGrow: 1,
@@ -1771,6 +2304,7 @@ class NeuralPayScene extends xb.Script {
         this.payrollEditorPanel,
         this.payrollListPanel,
         this.payrollStatusText,
+        automationBox,
       ],
     });
 
@@ -1780,8 +2314,8 @@ class NeuralPayScene extends xb.Script {
         new xb.UIPanel({
           style: {width: '100%', flexDirection: 'row', gap: 5},
           children: [
-            makeSubTabBtn('Auto-Sweeps', 'sweeps'),
-            makeSubTabBtn('Payroll', 'payroll'),
+            makeSubTabBtn(this.t.autoSweeps, 'sweeps'),
+            makeSubTabBtn(this.t.payroll, 'payroll'),
           ],
         }),
         this.autoSweepsSubPanel,
@@ -1875,13 +2409,13 @@ class NeuralPayScene extends xb.Script {
     });
 
     this.layoutToggleBtn = new xb.UIButton({
-      label: this.state.layoutMode === 'compact' ? 'Deck View' : 'Compact',
+      label: this.state.layoutMode === 'compact' ? this.t.deckView : this.t.compact,
       icon: 'fit_screen',
       style: {
         fontSize: 10,
         fontWeight: 'bold',
-        paddingLeft: 8,
-        paddingRight: 8,
+        paddingLeft: 7,
+        paddingRight: 7,
         paddingTop: 5,
         paddingBottom: 5,
         borderRadius: 9,
@@ -1889,6 +2423,24 @@ class NeuralPayScene extends xb.Script {
         color: p.cyan,
       },
       onClick: () => this.toggleLayoutMode(),
+    });
+
+    this.langToggleBtn = new xb.UIButton({
+      label: this.t.langToggleLabel,
+      style: {
+        fontSize: 10,
+        fontWeight: 'bold',
+        paddingLeft: 7,
+        paddingRight: 7,
+        paddingTop: 5,
+        paddingBottom: 5,
+        borderRadius: 9,
+        backgroundColor: p.indigoSoft,
+        color: p.indigo,
+        borderWidth: 1,
+        borderColor: p.indigo,
+      },
+      onClick: () => this.toggleLocale(),
     });
 
     return new xb.UICard({
@@ -1914,7 +2466,7 @@ class NeuralPayScene extends xb.Script {
           },
           children: [
             new xb.UIText({
-              text: 'NeuralPay Vault',
+              text: this.t.vaultTitle,
               style: {fontSize: 18, fontWeight: 'bold', color: p.textPrimary},
             }),
             badgeWrap,
@@ -1923,11 +2475,11 @@ class NeuralPayScene extends xb.Script {
         new xb.UIPanel({
           style: {width: '100%', flexDirection: 'row', gap: 4},
           children: [
-            this.makeTabButton('Vault', 'vault'),
-            this.makeTabButton('Signals', 'signals'),
-            this.makeTabButton('Swap', 'swap'),
-            this.makeTabButton('Sweeps', 'sweeps'),
-            this.makeTabButton('Dest.', 'dest'),
+            this.makeTabButton(this.t.tabVault, 'vault'),
+            this.makeTabButton(this.t.tabSignals, 'signals'),
+            this.makeTabButton(this.t.tabSwap, 'swap'),
+            this.makeTabButton(this.t.tabSweeps, 'sweeps'),
+            this.makeTabButton(this.t.tabDest, 'dest'),
           ],
         }),
         this.vaultPanel,
@@ -1942,25 +2494,26 @@ class NeuralPayScene extends xb.Script {
             flexDirection: 'row',
             justifyContent: 'space-between',
             alignItems: 'center',
-            gap: 5,
+            gap: 4,
           },
           children: [
             new xb.UIPanel({
-              style: {flexDirection: 'row', alignItems: 'center', gap: 5},
+              style: {flexDirection: 'row', alignItems: 'center', gap: 4},
               children: [
-                new xb.UIText({text: 'Audio', style: {fontSize: 10, color: p.textMuted}}),
+                new xb.UIText({text: this.t.audio, style: {fontSize: 10, color: p.textMuted}}),
                 soundToggle,
               ],
             }),
             this.layoutToggleBtn,
+            this.langToggleBtn,
             new xb.UIButton({
               label: this.state.theme === 'obsidian' ? 'Champagne' : 'Obsidian',
               icon: this.state.theme === 'obsidian' ? 'light_mode' : 'dark_mode',
               style: {
                 fontSize: 10,
                 fontWeight: 'bold',
-                paddingLeft: 8,
-                paddingRight: 8,
+                paddingLeft: 7,
+                paddingRight: 7,
                 paddingTop: 5,
                 paddingBottom: 5,
                 borderRadius: 9,
@@ -1970,12 +2523,12 @@ class NeuralPayScene extends xb.Script {
               onClick: () => this.toggleTheme(),
             }),
             new xb.UIButton({
-              label: 'Reset',
+              label: this.t.reset,
               icon: 'restart_alt',
               style: {
                 fontSize: 10,
-                paddingLeft: 7,
-                paddingRight: 7,
+                paddingLeft: 6,
+                paddingRight: 6,
                 paddingTop: 5,
                 paddingBottom: 5,
                 borderRadius: 9,
@@ -2370,7 +2923,7 @@ class NeuralPayScene extends xb.Script {
     });
 
     this.batchToggleBtn = new xb.UIButton({
-      label: this.batchMode ? 'Single' : 'Batch CSV',
+      label: this.batchMode ? this.t.single : this.t.batchCsv,
       icon: this.batchMode ? 'person' : 'upload_file',
       style: {
         fontSize: 10,
@@ -2392,6 +2945,35 @@ class NeuralPayScene extends xb.Script {
         soundFx.playTick(680);
         this.syncCenterModeVisibility();
       },
+    });
+
+    const payoutCurrRow = new xb.UIPanel({
+      style: {width: '100%', flexDirection: 'row', gap: 5},
+      children: PAYOUT_CURRENCIES.map((curr) => {
+        const btn = new xb.UIButton({
+          label: curr,
+          style: {
+            flexGrow: 1,
+            fontSize: 10,
+            fontWeight: 'bold',
+            paddingTop: 3,
+            paddingBottom: 3,
+            borderRadius: 7,
+            backgroundColor: curr === this.activePayoutCurrency ? p.emerald : p.panelBg,
+            color: curr === this.activePayoutCurrency ? p.inverseText : p.textSecondary,
+            borderWidth: 1,
+            borderColor: p.panelBorder,
+          },
+          onClick: () => {
+            this.activePayoutCurrency = curr;
+            soundFx.playTick(660);
+            this.refreshPayoutCurrencyUI();
+            this.refreshQuote();
+          },
+        });
+        this.payoutCurrencyBtns[curr] = btn;
+        return btn;
+      }),
     });
 
     this.singlePayoutPanel = new xb.UIPanel({
@@ -2427,7 +3009,7 @@ class NeuralPayScene extends xb.Script {
               },
               children: [
                 new xb.UIText({
-                  text: 'TRANSFER AMOUNT',
+                  text: this.t.transferAmount,
                   style: {fontSize: 10, color: p.textMuted, fontWeight: 'bold'},
                 }),
                 this.amountDisplayText,
@@ -2449,24 +3031,25 @@ class NeuralPayScene extends xb.Script {
             borderColor: p.emerald,
           },
           children: [
+            payoutCurrRow,
             new xb.UIPanel({
               style: {width: '100%', flexDirection: 'row', justifyContent: 'space-between'},
               children: [
-                new xb.UIText({text: 'Debit / Rate', style: {fontSize: 12, color: p.textMuted}}),
+                new xb.UIText({text: this.t.debitRate, style: {fontSize: 12, color: p.textMuted}}),
                 this.quoteRateText,
               ],
             }),
             new xb.UIPanel({
               style: {width: '100%', flexDirection: 'row', justifyContent: 'space-between'},
               children: [
-                new xb.UIText({text: 'Low Total Fee', style: {fontSize: 12, color: p.textMuted}}),
+                new xb.UIText({text: this.t.lowTotalFee, style: {fontSize: 12, color: p.textMuted}}),
                 this.quoteFeeText,
               ],
             }),
             new xb.UIPanel({
               style: {width: '100%', flexDirection: 'row', justifyContent: 'space-between'},
               children: [
-                new xb.UIText({text: 'Est. Arrival', style: {fontSize: 12, color: p.textMuted}}),
+                new xb.UIText({text: this.t.estArrival, style: {fontSize: 12, color: p.textMuted}}),
                 this.quoteEtaText,
               ],
             }),
@@ -2480,7 +3063,7 @@ class NeuralPayScene extends xb.Script {
               },
               children: [
                 new xb.UIText({
-                  text: 'Recipient Receives',
+                  text: this.t.recipientReceives,
                   style: {fontSize: 13, fontWeight: 'bold', color: p.textPrimary},
                 }),
                 this.quoteReceiveText,
@@ -2700,7 +3283,7 @@ class NeuralPayScene extends xb.Script {
               style: {flexDirection: 'column', gap: 1},
               children: [
                 new xb.UIText({
-                  text: 'Payout Destination',
+                  text: this.t.payoutTitle,
                   style: {fontSize: 20, fontWeight: 'bold', color: p.textPrimary},
                 }),
                 this.centerModeBadge,
@@ -2711,7 +3294,7 @@ class NeuralPayScene extends xb.Script {
               children: [
                 this.batchToggleBtn,
                 new xb.UIText({
-                  text: 'Live',
+                  text: this.t.live,
                   style: {fontSize: 11, color: p.textSecondary},
                 }),
                 this.liveToggle,
@@ -2783,7 +3366,7 @@ class NeuralPayScene extends xb.Script {
     });
 
     this.exportCsvBtn = new xb.UIButton({
-      label: 'Export CSV',
+      label: this.t.exportCsv,
       icon: 'table_view',
       style: {
         flexGrow: 1,
@@ -2798,7 +3381,7 @@ class NeuralPayScene extends xb.Script {
     });
 
     this.exportXmlBtn = new xb.UIButton({
-      label: 'Export XML',
+      label: this.t.exportXml,
       icon: 'download',
       style: {
         flexGrow: 1,
@@ -2813,7 +3396,7 @@ class NeuralPayScene extends xb.Script {
     });
 
     this.fxRefreshBtn = new xb.UIButton({
-      label: 'Refresh FX & Signals',
+      label: this.t.refreshFx,
       icon: 'sync',
       style: {
         flexGrow: 1,
@@ -2853,7 +3436,7 @@ class NeuralPayScene extends xb.Script {
           },
           children: [
             new xb.UIText({
-              text: 'Live Ledger',
+              text: this.t.ledgerTitle,
               style: {fontSize: 18, fontWeight: 'bold', color: p.textPrimary},
             }),
             this.ledgerCountText,
@@ -2875,7 +3458,7 @@ class NeuralPayScene extends xb.Script {
               style: {width: '100%', flexDirection: 'row', justifyContent: 'space-between'},
               children: [
                 new xb.UIText({
-                  text: 'SPOT FX FEED',
+                  text: this.t.spotFxFeed,
                   style: {fontSize: 10, color: p.textMuted, fontWeight: 'bold'},
                 }),
                 this.fxSourceText,
@@ -2898,7 +3481,7 @@ class NeuralPayScene extends xb.Script {
           children: [
             this.fxRefreshBtn,
             new xb.UIButton({
-              label: 'Clear',
+              label: this.t.clear,
               style: {
                 fontSize: 11,
                 paddingLeft: 12,
@@ -2932,6 +3515,99 @@ class NeuralPayScene extends xb.Script {
     this.signals = {BTC: btcSig, ETH: ethSig, USDC: usdcSig};
     this.syncSignalsAndChart();
     this.setActionStatus(`Loaded ${tf} ribbon curve (${btcSig.source}).`, this.p.cyan);
+  }
+
+  private setSignalsSubTab(tab: SignalsSubTab, runIfMissing: boolean) {
+    const p = this.p;
+    this.signalsSubTab = tab;
+    this.liveSignalsSubPanel.visible = tab === 'live';
+    this.mcSubPanel.visible = tab === 'montecarlo';
+    (['live', 'montecarlo'] as SignalsSubTab[]).forEach((t) => {
+      const btn = this.signalsSubTabBtns[t];
+      const active = t === tab;
+      btn.style.backgroundColor = active ? (t === 'montecarlo' ? p.gold : p.amber) : p.panelBg;
+      btn.style.color = active ? p.inverseText : p.textSecondary;
+    });
+    if (tab === 'montecarlo') {
+      if (!this.mcResult && runIfMissing) {
+        this.runMonteCarlo(false);
+      } else if (this.mcResult) {
+        this.refreshMonteCarloUI();
+        this.applyMonteCarloToChart();
+      }
+    } else {
+      this.syncSignalsAndChart(false);
+    }
+  }
+
+  private runMonteCarlo(announce: boolean) {
+    this.mcResult = runMonteCarloSimulation({
+      balances: this.state.balances,
+      rates: this.rates,
+      horizonDays: this.mcHorizonDays,
+      iterations: this.mcIterations,
+      volatilityScale: this.mcVolScale,
+      steps: 32,
+    });
+    this.refreshMonteCarloUI();
+    if (this.signalsSubTab === 'montecarlo') {
+      this.applyMonteCarloToChart();
+    }
+    if (announce) {
+      soundFx.playSettlement();
+      const label = this.mcHorizonDays === 365 ? '1Y' : `${this.mcHorizonDays}D`;
+      this.setActionStatus(
+        `Monte Carlo (${this.mcIterations} paths · ${label}): P50 ${formatEur(this.mcResult.p50EndEur)} · ${this.mcResult.probProfitPct.toFixed(1)}% profit odds.`,
+        this.p.gold,
+      );
+    }
+  }
+
+  private refreshMonteCarloUI() {
+    const p = this.p;
+    MC_HORIZONS.forEach((days) => {
+      const btn = this.mcHorizonBtns[days];
+      const active = days === this.mcHorizonDays;
+      btn.style.backgroundColor = active ? p.gold : p.panelBg;
+      btn.style.color = active ? p.inverseText : p.textSecondary;
+    });
+    MC_ITERATIONS.forEach((iters) => {
+      const btn = this.mcIterBtns[iters];
+      const active = iters === this.mcIterations;
+      btn.style.backgroundColor = active ? p.cyan : p.panelInset;
+      btn.style.color = active ? p.inverseText : p.textMuted;
+    });
+    this.mcVolLabel.text = `Volatility Stress: ${this.mcVolScale.toFixed(1)}×`;
+
+    const mc = this.mcResult;
+    if (!mc) return;
+    const sign = mc.expectedReturnPct >= 0 ? '+' : '';
+    this.mcMedianText.text = formatEur(mc.p50EndEur);
+    this.mcReturnText.text = `${sign}${mc.expectedReturnPct.toFixed(1)}%`;
+    this.mcReturnText.style.color = mc.expectedReturnPct >= 0 ? p.emerald : p.red;
+    this.mcRangeText.text = `P10 ${formatEur(mc.p10EndEur)}  ·  P90 ${formatEur(mc.p90EndEur)}`;
+    this.mcVarText.text = `95% VaR ${formatEur(mc.var95Eur)}  ·  CVaR ${formatEur(mc.cvar95Eur)}`;
+    this.mcProfitText.text = `Prob. of Profit: ${mc.probProfitPct.toFixed(1)}%  (Vol ~${mc.portfolioVolAnnualPct.toFixed(1)}%/yr)`;
+    this.mcProfitText.style.color = mc.probProfitPct >= 50 ? p.emerald : p.amber;
+    this.mcProfitBar.value = Math.min(1, Math.max(0, mc.probProfitPct / 100));
+    const btSign = mc.backtestReturnPct >= 0 ? '+' : '';
+    this.mcBacktestText.text = `Backtest: ${btSign}${mc.backtestReturnPct.toFixed(1)}%  ·  Max DD -${mc.backtestMaxDrawdownPct.toFixed(1)}%`;
+    this.mcBacktestText.style.color = mc.backtestReturnPct >= 0 ? p.cyan : p.amber;
+    this.mcMetaText.text = `${mc.iterations} correlated GBM paths · ${mc.horizonDays === 365 ? '1Y' : `${mc.horizonDays}D`} horizon`;
+  }
+
+  private applyMonteCarloToChart() {
+    const mc = this.mcResult;
+    if (!mc) return;
+    this.ribbonChart.setMonteCarloFan(mc, this.mcShowBacktest);
+    this.ribbonChart.setBalances(this.state.balances, this.rates);
+    const label = mc.horizonDays === 365 ? '1Y' : `${mc.horizonDays}D`;
+    const sign = mc.expectedReturnPct >= 0 ? '+' : '';
+    const btTag = this.mcShowBacktest ? 'BACKTEST + ' : '';
+    this.chartCaptionTitle.text = `${btTag}MONTE CARLO · ${label} · P50 ${sign}${mc.expectedReturnPct.toFixed(1)}%`;
+    this.chartCaptionTitle.style.color = this.p.gold;
+    this.defaultChartCaptionMeta = `Hover for ${this.mcShowBacktest ? 'Backtest / ' : ''}P10-P90  |  Click to cycle horizon  (${mc.iterations} paths)`;
+    this.chartCaptionMeta.text = this.defaultChartCaptionMeta;
   }
 
   private syncSignalsAndChart(syncSlider = true) {
@@ -2994,20 +3670,24 @@ class NeuralPayScene extends xb.Script {
       this.alertSlider.value = norm;
     }
 
-    this.ribbonChart.setSeries(
-      this.activeChartAsset,
-      sig.series,
-      alertCfg.targetEur,
-      alertCfg.enabled,
-      this.state.chartTimeframe,
-    );
-    this.ribbonChart.setBalances(this.state.balances, this.rates);
+    if (this.signalsSubTab === 'montecarlo' && this.mcResult) {
+      this.applyMonteCarloToChart();
+    } else {
+      this.ribbonChart.setSeries(
+        this.activeChartAsset,
+        sig.series,
+        alertCfg.targetEur,
+        alertCfg.enabled,
+        this.state.chartTimeframe,
+      );
+      this.ribbonChart.setBalances(this.state.balances, this.rates);
 
-    const hitBadge = hit ? ' · ALERT HIT' : '';
-    this.chartCaptionTitle.text = `${this.activeChartAsset}/EUR · ${sig.timeframe} · ${sign}${sig.changePct.toFixed(2)}%${hitBadge}`;
-    this.chartCaptionTitle.style.color = hit ? p.emerald : activeColor;
-    this.defaultChartCaptionMeta = `Hover for price tooltip  |  Click to cycle  (${sig.source})`;
-    this.chartCaptionMeta.text = this.defaultChartCaptionMeta;
+      const hitBadge = hit ? ' · ALERT HIT' : '';
+      this.chartCaptionTitle.text = `${this.activeChartAsset}/EUR · ${sig.timeframe} · ${sign}${sig.changePct.toFixed(2)}%${hitBadge}`;
+      this.chartCaptionTitle.style.color = hit ? p.emerald : activeColor;
+      this.defaultChartCaptionMeta = `Hover for price tooltip  |  Click to cycle  (${sig.source})`;
+      this.chartCaptionMeta.text = this.defaultChartCaptionMeta;
+    }
 
     this.refreshAllocationBars();
   }
@@ -4217,10 +4897,24 @@ class NeuralPayScene extends xb.Script {
     });
 
     if (executedCount > 0) {
+      let taxReservedNote = '';
+      if (this.state.taxReserveEnabled && totalSweptEur > 0) {
+        const desiredTax = Number((totalSweptEur * (this.state.taxReservePct / 100)).toFixed(2));
+        const actualTax = Math.min(this.state.balances.EUR, desiredTax);
+        if (actualTax >= 1) {
+          this.state.balances.EUR = Math.max(
+            0,
+            Number((this.state.balances.EUR - actualTax).toFixed(2)),
+          );
+          this.state.taxReserveEur = Number((this.state.taxReserveEur + actualTax).toFixed(2));
+          taxReservedNote = ` · Tax +${formatEur(actualTax)}`;
+        }
+      }
       this.state.history = this.state.history.slice(0, 40);
       saveState(this.state);
       this.refreshBalances();
       this.refreshSecurityUI();
+      this.refreshTreasuryAndAutomationUI();
       this.refreshSwapUI();
       this.ribbonChart.setBalances(this.state.balances, this.rates);
       this.rebuildSweepsList();
@@ -4231,7 +4925,7 @@ class NeuralPayScene extends xb.Script {
         this.showFloatingReceipt(lastRecord);
       }
       const prefix = fromFxTick ? 'Auto-FX Sweep' : 'Sweep';
-      const msg = `✓ ${prefix}: ${executedCount} rule${executedCount > 1 ? 's' : ''} (${formatEur(totalSweptEur)} net → IBAN).`;
+      const msg = `✓ ${prefix}: ${executedCount} rule${executedCount > 1 ? 's' : ''} (${formatEur(totalSweptEur)} net → IBAN${taxReservedNote}).`;
       this.sweepStatusText.text = msg;
       this.sweepStatusText.style.color = this.p.emerald;
       this.setActionStatus(msg, this.p.emerald);
@@ -4300,8 +4994,8 @@ class NeuralPayScene extends xb.Script {
         }
       }
       this.sendButton.label = this.state.liveMode
-        ? 'Authorize Live IBAN Transfer'
-        : 'Send to IBAN';
+        ? this.t.authorizeLiveIban
+        : this.t.sendToIban;
     } else {
       this.destLabelText.text = 'Linked Crypto Wallet (EVM / BTC)';
       this.destInput.placeholder = '0x71C7… or bc1q…';
@@ -4320,7 +5014,7 @@ class NeuralPayScene extends xb.Script {
           this.recipientInput.value = matchWallet.label;
         }
       }
-      this.sendButton.label = 'Instant Crypto Payout';
+      this.sendButton.label = this.t.instantCryptoPayout;
     }
 
     this.sendButton.style.backgroundColor = accent;
@@ -4375,10 +5069,204 @@ class NeuralPayScene extends xb.Script {
         : p.textMuted;
   }
 
+  private toggleLocale() {
+    this.state.locale = this.state.locale === 'en' ? 'nl' : 'en';
+    saveState(this.state);
+    soundFx.playTick(720);
+    this.rebuildSpatialCardsPreservingState();
+    this.setActionStatus(
+      this.state.locale === 'nl'
+        ? 'Taal gewijzigd naar Nederlands (NL).'
+        : 'Language switched to English (EN).',
+      this.p.indigo,
+    );
+  }
+
+  private convertTreasury(
+    direction: 'eur_to_usd' | 'eur_to_gbp' | 'usd_to_eur' | 'gbp_to_eur',
+  ) {
+    if (this.pinLocked) {
+      this.ensureUnlocked();
+      return;
+    }
+    const eurChunk = 500;
+    if (direction === 'eur_to_usd') {
+      if (this.state.balances.EUR < eurChunk) {
+        soundFx.playError();
+        this.setActionStatus('Insufficient EUR balance for €500 → USD conversion.', this.p.red);
+        return;
+      }
+      const gained = Number((eurChunk * this.rates.eurToUsd).toFixed(2));
+      this.state.balances.EUR = Number((this.state.balances.EUR - eurChunk).toFixed(2));
+      this.state.treasuryBalances.USD = Number((this.state.treasuryBalances.USD + gained).toFixed(2));
+      this.setActionStatus(`✓ Converted €500 → ${formatFiat(gained, 'USD')}.`, this.p.cyan);
+    } else if (direction === 'eur_to_gbp') {
+      if (this.state.balances.EUR < eurChunk) {
+        soundFx.playError();
+        this.setActionStatus('Insufficient EUR balance for €500 → GBP conversion.', this.p.red);
+        return;
+      }
+      const gained = Number((eurChunk * this.rates.eurToGbp).toFixed(2));
+      this.state.balances.EUR = Number((this.state.balances.EUR - eurChunk).toFixed(2));
+      this.state.treasuryBalances.GBP = Number((this.state.treasuryBalances.GBP + gained).toFixed(2));
+      this.setActionStatus(`✓ Converted €500 → ${formatFiat(gained, 'GBP')}.`, this.p.indigo);
+    } else if (direction === 'usd_to_eur') {
+      const amtUsd = Math.min(this.state.treasuryBalances.USD, 500);
+      if (amtUsd < 10) {
+        soundFx.playError();
+        this.setActionStatus('Insufficient USD treasury balance.', this.p.amber);
+        return;
+      }
+      const gainedEur = Number((amtUsd / this.rates.eurToUsd).toFixed(2));
+      this.state.treasuryBalances.USD = Number((this.state.treasuryBalances.USD - amtUsd).toFixed(2));
+      this.state.balances.EUR = Number((this.state.balances.EUR + gainedEur).toFixed(2));
+      this.setActionStatus(`✓ Converted ${formatFiat(amtUsd, 'USD')} → ${formatEur(gainedEur)}.`, this.p.emerald);
+    } else {
+      const amtGbp = Math.min(this.state.treasuryBalances.GBP, 500);
+      if (amtGbp < 10) {
+        soundFx.playError();
+        this.setActionStatus('Insufficient GBP treasury balance.', this.p.amber);
+        return;
+      }
+      const gainedEur = Number((amtGbp / this.rates.eurToGbp).toFixed(2));
+      this.state.treasuryBalances.GBP = Number((this.state.treasuryBalances.GBP - amtGbp).toFixed(2));
+      this.state.balances.EUR = Number((this.state.balances.EUR + gainedEur).toFixed(2));
+      this.setActionStatus(`✓ Converted ${formatFiat(amtGbp, 'GBP')} → ${formatEur(gainedEur)}.`, this.p.emerald);
+    }
+    saveState(this.state);
+    soundFx.playSettlement();
+    this.refreshBalances();
+    this.refreshTreasuryAndAutomationUI();
+  }
+
+  private refreshPayoutCurrencyUI() {
+    const p = this.p;
+    PAYOUT_CURRENCIES.forEach((curr) => {
+      const btn = this.payoutCurrencyBtns[curr];
+      if (!btn) return;
+      const active = curr === this.activePayoutCurrency;
+      btn.style.backgroundColor = active ? p.emerald : p.panelBg;
+      btn.style.color = active ? p.inverseText : p.textSecondary;
+    });
+  }
+
+  private refreshTreasuryAndAutomationUI() {
+    if (this.treasuryUsdText) {
+      this.treasuryUsdText.text = formatFiat(this.state.treasuryBalances.USD, 'USD');
+    }
+    if (this.treasuryGbpText) {
+      this.treasuryGbpText.text = formatFiat(this.state.treasuryBalances.GBP, 'GBP');
+    }
+    if (this.treasuryFxText) {
+      this.treasuryFxText.text = `1€ = $${this.rates.eurToUsd.toFixed(2)} · £${this.rates.eurToGbp.toFixed(2)}`;
+    }
+    if (this.taxReserveText) {
+      this.taxReserveText.text = `Reserved: ${formatEur(this.state.taxReserveEur)}`;
+    }
+    if (this.taxReservePctLabel) {
+      this.taxReservePctLabel.text = `Tax Split: ${this.state.taxReservePct}%`;
+    }
+    if (this.autoRebalancePresetBtn) {
+      const preset =
+        REBALANCE_PRESETS.find((r) => r.id === this.state.autoRebalancePresetId) ??
+        REBALANCE_PRESETS[0];
+      this.autoRebalancePresetBtn.label = preset.label;
+    }
+    if (this.autoRebalanceStatusText) {
+      if (!this.state.autoRebalanceEnabled) {
+        this.autoRebalanceStatusText.text = 'Auto-rebalance off';
+      } else if (this.state.lastAutoRebalanceAt) {
+        this.autoRebalanceStatusText.text = `Active · Last run ${formatTimeAgo(this.state.lastAutoRebalanceAt)}`;
+      } else {
+        this.autoRebalanceStatusText.text = 'Active · Scheduled check ready';
+      }
+    }
+  }
+
+  private splitTaxReserve(baseEur: number) {
+    if (this.pinLocked) {
+      this.ensureUnlocked();
+      return;
+    }
+    const desired = Number((baseEur * (this.state.taxReservePct / 100)).toFixed(2));
+    const amt = Math.min(this.state.balances.EUR, desired);
+    if (amt < 1) {
+      soundFx.playError();
+      this.setActionStatus('Insufficient EUR balance to fund tax reserve.', this.p.amber);
+      return;
+    }
+    this.state.balances.EUR = Number((this.state.balances.EUR - amt).toFixed(2));
+    this.state.taxReserveEur = Number((this.state.taxReserveEur + amt).toFixed(2));
+    const record: TransferRecord = {
+      id: `tx-tax-${Date.now()}`,
+      timestamp: Date.now(),
+      railId: 'rebalance',
+      railLabel: 'TAX RESERVE',
+      recipient: `Tax Vault (${this.state.taxReservePct}%)`,
+      destinationMasked: 'EUR Reserve Pocket',
+      amountEur: amt,
+      sourceAmount: amt,
+      sourceAsset: 'EUR',
+      feeEur: 0,
+      netEur: amt,
+      liveMode: this.state.liveMode,
+      status: 'TaxReserve',
+      refCode: makeRefCode(),
+    };
+    this.state.history.unshift(record);
+    this.state.history = this.state.history.slice(0, 40);
+    saveState(this.state);
+    soundFx.playSettlement();
+    this.refreshBalances();
+    this.rebuildLedger();
+    this.setActionStatus(`✓ Reserved ${formatEur(amt)} (${this.state.taxReservePct}%) to Tax Reserve.`, this.p.gold);
+  }
+
+  private releaseTaxReserve() {
+    if (this.pinLocked) {
+      this.ensureUnlocked();
+      return;
+    }
+    if (this.state.taxReserveEur < 1) {
+      soundFx.playTick(500);
+      this.setActionStatus('Tax reserve is currently empty.', this.p.textMuted);
+      return;
+    }
+    const amt = this.state.taxReserveEur;
+    this.state.balances.EUR = Number((this.state.balances.EUR + amt).toFixed(2));
+    this.state.taxReserveEur = 0;
+    saveState(this.state);
+    soundFx.playTick(740);
+    this.refreshBalances();
+    this.setActionStatus(`✓ Released ${formatEur(amt)} back to EUR vault.`, this.p.emerald);
+  }
+
+  private runScheduledAutoRebalance(announce: boolean) {
+    if (this.pinLocked && this.state.pinHash && this.state.pinSalt) {
+      if (announce) this.ensureUnlocked();
+      return;
+    }
+    const preset =
+      REBALANCE_PRESETS.find((r) => r.id === this.state.autoRebalancePresetId) ??
+      REBALANCE_PRESETS[0];
+    const plan = computeRebalancePlan(this.state.balances, this.rates, preset.weights);
+    if (plan.turnoverEur < 50) {
+      if (announce) {
+        soundFx.playTick(520);
+        this.setActionStatus(`Auto-rebalance (${preset.label}): already aligned.`, this.p.amber);
+      }
+      return;
+    }
+    this.activeRebalanceId = preset.id;
+    this.state.lastAutoRebalanceAt = Date.now();
+    this.executeRebalance();
+    this.refreshTreasuryAndAutomationUI();
+  }
+
   private refreshBalances() {
     const p = this.p;
     this.totalBalanceText.text = formatEur(
-      totalBalanceEur(this.state.balances, this.rates),
+      totalTreasuryEur(this.state.balances, this.state.treasuryBalances, this.rates),
     );
     this.assetBalanceTexts.EUR.text = formatEur(this.state.balances.EUR);
     this.assetBalanceTexts.USDC.text = this.state.balances.USDC.toLocaleString(
@@ -4397,6 +5285,10 @@ class NeuralPayScene extends xb.Script {
 
     this.ribbonChart.setBalances(this.state.balances, this.rates);
     this.refreshAllocationBars();
+    this.refreshTreasuryAndAutomationUI();
+    if (this.signalsSubTab === 'montecarlo') {
+      this.runMonteCarlo(false);
+    }
   }
 
   private refreshQuote() {
@@ -4428,10 +5320,17 @@ class NeuralPayScene extends xb.Script {
     }
 
     this.quoteEtaText.text = quote.etaLabel;
-    this.quoteReceiveText.text =
-      rail.targetCurrency === 'EUR'
-        ? formatEur(quote.netEur)
-        : formatAssetAmount(quote.netEur / this.rates.USDC, 'USDC');
+    if (rail.targetCurrency === 'EUR') {
+      const mult =
+        this.activePayoutCurrency === 'USD'
+          ? this.rates.eurToUsd
+          : this.activePayoutCurrency === 'GBP'
+            ? this.rates.eurToGbp
+            : 1;
+      this.quoteReceiveText.text = formatFiat(quote.netEur * mult, this.activePayoutCurrency);
+    } else {
+      this.quoteReceiveText.text = formatAssetAmount(quote.netEur / this.rates.USDC, 'USDC');
+    }
     this.quoteSavingsText.text = `Est. savings vs legacy bank wire: ${formatEur(quote.savingsEur)}`;
   }
 
@@ -4904,6 +5803,7 @@ class NeuralPayScene extends xb.Script {
         rail.destinationType === 'wallet'
           ? getCryptoNetwork(this.activeNetworkId).shortName
           : undefined,
+      targetCurrency: rail.targetCurrency === 'EUR' ? this.activePayoutCurrency : undefined,
       integrityHash: auth?.hash,
       isoXmlPayload: auth?.xml,
     };
@@ -5043,6 +5943,7 @@ class NeuralPayScene extends xb.Script {
 
     filtered.slice(0, 24).forEach((tx) => {
       const metaParts = [tx.railLabel];
+      if (tx.targetCurrency && tx.targetCurrency !== 'EUR') metaParts.push(tx.targetCurrency);
       if (tx.feeTierLabel) metaParts.push(tx.feeTierLabel);
       if (tx.networkLabel) metaParts.push(tx.networkLabel);
       if (tx.bic) metaParts.push(tx.bic);
@@ -5053,7 +5954,7 @@ class NeuralPayScene extends xb.Script {
           ? p.emerald
           : tx.status === 'Swept' || tx.status === 'Batch'
             ? p.cyan
-            : tx.status === 'Scheduled'
+            : tx.status === 'Scheduled' || tx.status === 'TaxReserve'
               ? p.gold
               : tx.status === 'Swapped' || tx.status === 'Rebalanced'
                 ? p.indigo
@@ -5228,12 +6129,18 @@ class NeuralPayScene extends xb.Script {
     if (event.target === this.ribbonChart.hitTarget && event.intersection?.point) {
       const info = this.ribbonChart.scrubWorldPoint(event.intersection.point);
       if (info) {
-        const priceStr =
-          this.activeChartAsset === 'USDC'
-            ? `€${info.price.toFixed(4)}`
-            : `€${Math.round(info.price).toLocaleString('en-US')}`;
         const sign = info.pctFromStart >= 0 ? '+' : '';
-        this.chartCaptionMeta.text = `${this.activeChartAsset} ${priceStr}  (${sign}${info.pctFromStart.toFixed(2)}% · ${info.timeLabel})`;
+        if (info.isBacktest) {
+          this.chartCaptionMeta.text = `BACKTEST · ${info.timeLabel} · €${Math.round(info.price).toLocaleString('en-US')} (${sign}${info.pctFromStart.toFixed(1)}%)`;
+        } else if (typeof info.p10 === 'number' && typeof info.p90 === 'number') {
+          this.chartCaptionMeta.text = `${info.timeLabel} · P50 €${Math.round(info.price).toLocaleString('en-US')} (${sign}${info.pctFromStart.toFixed(1)}%) · P10 €${Math.round(info.p10).toLocaleString('en-US')} – P90 €${Math.round(info.p90).toLocaleString('en-US')}`;
+        } else {
+          const priceStr =
+            this.activeChartAsset === 'USDC'
+              ? `€${info.price.toFixed(4)}`
+              : `€${Math.round(info.price).toLocaleString('en-US')}`;
+          this.chartCaptionMeta.text = `${this.activeChartAsset} ${priceStr}  (${sign}${info.pctFromStart.toFixed(2)}% · ${info.timeLabel})`;
+        }
       }
     }
   }
@@ -5265,14 +6172,21 @@ class NeuralPayScene extends xb.Script {
       this.setActionStatus(`Vault switched rail → ${next.label}`, next.accentColor);
       event.stopPropagation();
     } else if (event.target === this.ribbonChart.hitTarget) {
-      const idx = CHART_ASSETS.indexOf(this.activeChartAsset);
-      this.activeChartAsset = CHART_ASSETS[(idx + 1) % CHART_ASSETS.length];
-      soundFx.playTick(780);
-      this.syncSignalsAndChart();
-      this.setActionStatus(
-        `3D Ribbon chart → ${this.activeChartAsset}/EUR (${this.signals[this.activeChartAsset].trend})`,
-        this.p.cyan,
-      );
+      if (this.signalsSubTab === 'montecarlo') {
+        const idx = MC_HORIZONS.indexOf(this.mcHorizonDays);
+        this.mcHorizonDays = MC_HORIZONS[(idx + 1) % MC_HORIZONS.length];
+        soundFx.playTick(780);
+        this.runMonteCarlo(true);
+      } else {
+        const idx = CHART_ASSETS.indexOf(this.activeChartAsset);
+        this.activeChartAsset = CHART_ASSETS[(idx + 1) % CHART_ASSETS.length];
+        soundFx.playTick(780);
+        this.syncSignalsAndChart();
+        this.setActionStatus(
+          `3D Ribbon chart → ${this.activeChartAsset}/EUR (${this.signals[this.activeChartAsset].trend})`,
+          this.p.cyan,
+        );
+      }
       event.stopPropagation();
     } else if (event.target === this.receiptCard.hitTarget) {
       const rec = this.receiptCard.visibleRecord;
@@ -5321,6 +6235,20 @@ class NeuralPayScene extends xb.Script {
     if (this.scheduleTimer > 30 && !this.settling && !this.pinLocked) {
       this.scheduleTimer = 0;
       this.runDueSchedules(false);
+    }
+
+    this.autoRebalanceTimer += dt;
+    if (
+      this.autoRebalanceTimer > 60 &&
+      this.state.autoRebalanceEnabled &&
+      !this.settling &&
+      !this.pinLocked
+    ) {
+      this.autoRebalanceTimer = 0;
+      const last = this.state.lastAutoRebalanceAt ?? 0;
+      if (Date.now() - last >= AUTO_REBALANCE_INTERVAL_MS) {
+        this.runScheduledAutoRebalance(false);
+      }
     }
   }
 
