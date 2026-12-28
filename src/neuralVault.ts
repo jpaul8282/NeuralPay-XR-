@@ -100,6 +100,10 @@ export class NeuralVault {
   private readonly goldRing: THREE.Mesh;
   private readonly crystalCore: THREE.Mesh;
   private readonly neuralLattice: THREE.LineSegments;
+  private readonly plinthMat: THREE.MeshStandardMaterial;
+  private readonly finMat: THREE.MeshStandardMaterial;
+  private readonly shadowMat: THREE.MeshBasicMaterial;
+  private readonly pylonMat: THREE.MeshStandardMaterial;
   private readonly beaconHeads: THREE.Mesh[] = [];
   private readonly beaconHalos: THREE.Mesh[] = [];
   private readonly conduitMeshes: THREE.Mesh[] = [];
@@ -134,18 +138,18 @@ export class NeuralVault {
     // 1. Soft grounding shadow disc
     const shadowGeo = new THREE.PlaneGeometry(0.66, 0.66);
     shadowGeo.rotateX(-Math.PI / 2);
-    const shadowMat = new THREE.MeshBasicMaterial({
+    this.shadowMat = new THREE.MeshBasicMaterial({
       map: shadowTex,
       transparent: true,
       depthWrite: false,
       opacity: 0.72,
     });
-    const shadowMesh = new THREE.Mesh(shadowGeo, shadowMat);
+    const shadowMesh = new THREE.Mesh(shadowGeo, this.shadowMat);
     shadowMesh.position.y = -0.002;
     shadowMesh.renderOrder = 0;
     this.group.add(shadowMesh);
     this.geometries.push(shadowGeo);
-    this.materials.push(shadowMat);
+    this.materials.push(this.shadowMat);
 
     // 2. Sculpted Lathe plinth base (matte anodized titanium)
     const lathePoints = [
@@ -158,17 +162,17 @@ export class NeuralVault {
       new THREE.Vector2(0.0, 0.056),
     ];
     const plinthGeo = new THREE.LatheGeometry(lathePoints, 48);
-    const plinthMat = new THREE.MeshStandardMaterial({
+    this.plinthMat = new THREE.MeshStandardMaterial({
       color: 0x1e2633,
       roughness: 0.62,
       metalness: 0.48,
     });
-    const plinth = new THREE.Mesh(plinthGeo, plinthMat);
+    const plinth = new THREE.Mesh(plinthGeo, this.plinthMat);
     plinth.castShadow = true;
     plinth.receiveShadow = true;
     this.group.add(plinth);
     this.geometries.push(plinthGeo);
-    this.materials.push(plinthMat);
+    this.materials.push(this.plinthMat);
 
     // 3. Machined dial inlay plate (offset +0.002 to avoid Z-fighting)
     const dialGeo = new THREE.CylinderGeometry(0.178, 0.178, 0.004, 48);
@@ -217,20 +221,20 @@ export class NeuralVault {
       bevelSegments: 2,
     });
     finGeo.translate(0, 0, -0.006);
-    const finMat = new THREE.MeshStandardMaterial({
+    this.finMat = new THREE.MeshStandardMaterial({
       color: 0x334155,
       roughness: 0.34,
       metalness: 0.82,
     });
     for (let i = 0; i < 6; i++) {
-      const fin = new THREE.Mesh(finGeo, finMat);
+      const fin = new THREE.Mesh(finGeo, this.finMat);
       const angle = (i / 6) * Math.PI * 2 + Math.PI / 6;
       fin.position.set(Math.cos(angle) * 0.188, 0.01, Math.sin(angle) * 0.188);
       fin.rotation.y = -angle;
       this.group.add(fin);
     }
     this.geometries.push(finGeo);
-    this.materials.push(finMat);
+    this.materials.push(this.finMat);
 
     // 6. Floating core pedestal center Y
     const coreY = 0.175;
@@ -341,7 +345,7 @@ export class NeuralVault {
 
     // 8. Four satellite destination beacons (SEPA/IBAN, USDC, BTC, ETH)
     const pylonGeo = new THREE.CylinderGeometry(0.008, 0.014, 0.052, 12);
-    const pylonMat = new THREE.MeshStandardMaterial({
+    this.pylonMat = new THREE.MeshStandardMaterial({
       color: 0x263244,
       roughness: 0.52,
       metalness: 0.7,
@@ -350,14 +354,14 @@ export class NeuralVault {
     const haloGeo = new THREE.RingGeometry(0.022, 0.028, 24);
     haloGeo.rotateX(-Math.PI / 2);
     this.geometries.push(pylonGeo, headGeo, haloGeo);
-    this.materials.push(pylonMat);
+    this.materials.push(this.pylonMat);
 
     const beaconAngles = [-0.95, -0.32, 0.32, 0.95]; // front arc facing user
     beaconAngles.forEach((ang, idx) => {
       const bx = Math.sin(ang) * 0.21;
       const bz = Math.cos(ang) * 0.21;
 
-      const pylon = new THREE.Mesh(pylonGeo, pylonMat);
+      const pylon = new THREE.Mesh(pylonGeo, this.pylonMat);
       pylon.position.set(bx, 0.058, bz);
       this.group.add(pylon);
 
@@ -476,6 +480,15 @@ export class NeuralVault {
     this.activeBeacon = beaconIndex;
     this.targetAccent.set(hexColor);
     this.liveMode = liveMode;
+  }
+
+  public setTheme(mode: 'obsidian' | 'champagne') {
+    const isLight = mode === 'champagne';
+    this.plinthMat.color.setHex(isLight ? 0xd9cbb3 : 0x1e2633);
+    this.plinthMat.metalness = isLight ? 0.35 : 0.48;
+    this.finMat.color.setHex(isLight ? 0xb4945c : 0x334155);
+    this.pylonMat.color.setHex(isLight ? 0x9e8253 : 0x263244);
+    this.shadowMat.opacity = isLight ? 0.36 : 0.72;
   }
 
   public setHovered(hovered: boolean) {

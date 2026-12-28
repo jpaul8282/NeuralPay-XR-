@@ -18,6 +18,13 @@ body {
   background-size: cover;
   background-position: center;
   background-repeat: no-repeat;
+  transition: background-color 0.35s ease, color 0.35s ease;
+}
+
+body[data-theme='champagne'] {
+  background-color: #f3ece0;
+  background-image: radial-gradient(circle at 22% 18%, rgba(255, 250, 238, 0.96), rgba(226, 211, 184, 0.92));
+  color: #1f1b16;
 }
 a {
   color: #ff0;

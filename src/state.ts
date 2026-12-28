@@ -1,15 +1,61 @@
 import type {
   AssetSymbol,
   Balances,
+  ChartTimeframe,
+  CryptoNetworkId,
+  FeeTierConfig,
+  FeeTierId,
   FxRates,
+  LayoutMode,
+  LinkedWallet,
   PayoutDestination,
+  PriceAlertConfig,
   RailConfig,
   RailId,
+  ScheduledPayment,
+  ScheduleFrequency,
+  SweepRule,
+  ThemeMode,
   TransferRecord,
 } from './types.ts';
 import {maskDestination} from './iban.ts';
+import {getCryptoNetwork} from './wallets.ts';
 
-const STORAGE_KEY = 'neuralpay_xr_state_v1';
+const STORAGE_KEY = 'neuralpay_xr_state_v3';
+
+export const FEE_TIERS: FeeTierConfig[] = [
+  {
+    id: 'economy',
+    label: 'Economy Batch (0.05% · max €0.15)',
+    shortLabel: 'ECONOMY',
+    feePercent: 0.0005,
+    feeMinEur: 0,
+    feeMaxEur: 0.15,
+    eta: 'Next business day · SEPA Batch',
+  },
+  {
+    id: 'instant',
+    label: 'SEPA Instant (0.10% · max €0.25)',
+    shortLabel: 'INSTANT',
+    feePercent: 0.001,
+    feeMinEur: 0,
+    feeMaxEur: 0.25,
+    eta: '~10 sec · 24/7 Rail',
+  },
+  {
+    id: 'priority',
+    label: 'Priority Express (0.18% · max €3.50)',
+    shortLabel: 'PRIORITY',
+    feePercent: 0.0018,
+    feeMinEur: 0.5,
+    feeMaxEur: 3.5,
+    eta: 'Immediate · ISO 20022 Priority',
+  },
+];
+
+export function getFeeTier(id: FeeTierId): FeeTierConfig {
+  return FEE_TIERS.find((t) => t.id === id) ?? FEE_TIERS[1];
+}
 
 export const RAILS: RailConfig[] = [
   {
@@ -84,15 +130,15 @@ export const RAILS: RailConfig[] = [
   },
   {
     id: 'crypto_wallet',
-    label: 'Direct Crypto Wallet',
+    label: 'Instant Crypto Payout',
     shortLabel: 'CRYPTO WALLET',
     destinationType: 'wallet',
     sourceAsset: 'USDC',
     targetCurrency: 'USDC',
     feePercent: 0.0005,
-    feeMinEur: 0.05,
+    feeMinEur: 0.02,
     feeMaxEur: 0.95,
-    eta: '~15 sec · Low-Gas L2',
+    eta: '~3 sec · Low-Gas L2',
     accentColor: '#22d3ee',
     beaconIndex: 1,
   },
@@ -105,49 +151,251 @@ export function getRail(id: RailId): RailConfig {
 export interface TransferQuote {
   amountEur: number;
   feeEur: number;
+  networkFeeEur: number;
   netEur: number;
   sourceAsset: AssetSymbol;
   sourceAmount: number;
   rateEurPerUnit: number;
   legacyBankFeeEur: number;
   savingsEur: number;
+  effectiveFeePercent: number;
+  etaLabel: string;
 }
 
 export function computeQuote(
   rail: RailConfig,
   amountEur: number,
   rates: FxRates,
+  feeTierId: FeeTierId = 'instant',
+  cryptoNetworkId: CryptoNetworkId = 'base',
 ): TransferQuote {
   const safeAmount = Math.max(0, amountEur);
-  const rawFee = safeAmount * rail.feePercent;
-  const feeEur = Number(
-    Math.min(rail.feeMaxEur, Math.max(rail.feeMinEur, rawFee)).toFixed(2),
-  );
+  let feeEur = 0;
+  let networkFeeEur = 0;
+  let effectiveFeePercent = rail.feePercent;
+  let etaLabel = rail.eta;
+
+  if (rail.destinationType === 'iban') {
+    const tier = getFeeTier(feeTierId);
+    // For crypto-to-IBAN bridges, add a transparent 0.04% FX spread on top of tier fee.
+    const fxSpread = rail.sourceAsset === 'EUR' ? 0 : 0.0004;
+    effectiveFeePercent = tier.feePercent + fxSpread;
+    const rawFee = safeAmount * effectiveFeePercent;
+    const maxCap = rail.sourceAsset === 'EUR' ? tier.feeMaxEur : tier.feeMaxEur + 1.5;
+    feeEur = Number(Math.min(maxCap, Math.max(tier.feeMinEur, rawFee)).toFixed(2));
+    etaLabel = tier.eta;
+  } else {
+    const net = getCryptoNetwork(cryptoNetworkId);
+    networkFeeEur = net.estimatedFeeEur;
+    const protocolFee = Math.min(0.45, safeAmount * 0.0004);
+    feeEur = Number((protocolFee + networkFeeEur).toFixed(2));
+    effectiveFeePercent = safeAmount > 0 ? feeEur / safeAmount : 0;
+    etaLabel = net.eta;
+  }
+
   const netEur = Number(Math.max(0, safeAmount - feeEur).toFixed(2));
   const rateEurPerUnit = rates[rail.sourceAsset] || 1;
   const sourceAmount = safeAmount / rateEurPerUnit;
-  // Typical traditional wire/exchange spread comparison (1.6% + €4).
   const legacyBankFeeEur = Number((safeAmount * 0.016 + 4).toFixed(2));
   const savingsEur = Number(Math.max(0, legacyBankFeeEur - feeEur).toFixed(2));
 
   return {
     amountEur: safeAmount,
     feeEur,
+    networkFeeEur,
     netEur,
     sourceAsset: rail.sourceAsset,
     sourceAmount,
     rateEurPerUnit,
     legacyBankFeeEur,
     savingsEur,
+    effectiveFeePercent,
+    etaLabel,
   };
 }
 
 export interface PersistedState {
   liveMode: boolean;
+  theme: ThemeMode;
+  layoutMode: LayoutMode;
+  chartTimeframe: ChartTimeframe;
+  autoSweepMasterEnabled: boolean;
+  dailyCapEur: number;
+  pinHash?: string;
+  pinSalt?: string;
+  priceAlerts: Record<Exclude<AssetSymbol, 'EUR'>, PriceAlertConfig>;
   balances: Balances;
   destinations: PayoutDestination[];
+  linkedWallets: LinkedWallet[];
+  sweepRules: SweepRule[];
+  scheduledPayments: ScheduledPayment[];
   history: TransferRecord[];
 }
+
+export interface SwapQuote {
+  fromAsset: AssetSymbol;
+  toAsset: AssetSymbol;
+  amountEur: number;
+  fromAmount: number;
+  toAmount: number;
+  feeEur: number;
+  netEur: number;
+  rateFromTo: number;
+}
+
+export interface RebalancePreset {
+  id: string;
+  label: string;
+  weights: Record<AssetSymbol, number>; // sum = 1
+}
+
+export const REBALANCE_PRESETS: RebalancePreset[] = [
+  {
+    id: 'balanced',
+    label: 'Balanced (40/30/20/10)',
+    weights: {EUR: 0.4, USDC: 0.3, BTC: 0.2, ETH: 0.1},
+  },
+  {
+    id: 'yield_stable',
+    label: 'Stable Yield (30/50/15/5)',
+    weights: {EUR: 0.3, USDC: 0.5, BTC: 0.15, ETH: 0.05},
+  },
+  {
+    id: 'growth',
+    label: 'Growth Crypto (15/20/40/25)',
+    weights: {EUR: 0.15, USDC: 0.2, BTC: 0.4, ETH: 0.25},
+  },
+];
+
+export function computeSwapQuote(
+  fromAsset: AssetSymbol,
+  toAsset: AssetSymbol,
+  amountEur: number,
+  rates: FxRates,
+): SwapQuote {
+  const safeEur = Math.max(0, amountEur);
+  const feePct = fromAsset === toAsset ? 0 : 0.0008;
+  const feeEur = Number((safeEur * feePct).toFixed(2));
+  const netEur = Number(Math.max(0, safeEur - feeEur).toFixed(2));
+  const fromRate = rates[fromAsset] || 1;
+  const toRate = rates[toAsset] || 1;
+  return {
+    fromAsset,
+    toAsset,
+    amountEur: safeEur,
+    fromAmount: safeEur / fromRate,
+    toAmount: netEur / toRate,
+    feeEur,
+    netEur,
+    rateFromTo: fromRate / toRate,
+  };
+}
+
+export function computeRebalancePlan(
+  balances: Balances,
+  rates: FxRates,
+  weights: Record<AssetSymbol, number>,
+): {deltasEur: Record<AssetSymbol, number>; totalEur: number; turnoverEur: number} {
+  const totalEur = totalBalanceEur(balances, rates);
+  const keys: AssetSymbol[] = ['EUR', 'USDC', 'BTC', 'ETH'];
+  const deltasEur: Record<AssetSymbol, number> = {EUR: 0, USDC: 0, BTC: 0, ETH: 0};
+  let posSum = 0;
+  keys.forEach((k) => {
+    const current = balances[k] * rates[k];
+    const target = totalEur * weights[k];
+    const diff = Number((target - current).toFixed(2));
+    deltasEur[k] = diff;
+    if (diff > 0) posSum += diff;
+  });
+  return {deltasEur, totalEur, turnoverEur: Number(posSum.toFixed(2))};
+}
+
+const DEFAULT_PRICE_ALERTS: Record<Exclude<AssetSymbol, 'EUR'>, PriceAlertConfig> = {
+  BTC: {enabled: true, targetEur: 90500},
+  ETH: {enabled: true, targetEur: 3250},
+  USDC: {enabled: false, targetEur: 0.935},
+};
+
+export const FREQUENCY_LABELS: Record<ScheduleFrequency, string> = {
+  weekly: 'Weekly',
+  biweekly: 'Bi-Weekly',
+  monthly: 'Monthly',
+};
+
+export function advanceScheduleTimestamp(fromMs: number, freq: ScheduleFrequency): number {
+  const dayMs = 24 * 60 * 60 * 1000;
+  if (freq === 'weekly') return fromMs + 7 * dayMs;
+  if (freq === 'biweekly') return fromMs + 14 * dayMs;
+  return fromMs + 30 * dayMs;
+}
+
+export function computeDailyOutgoingEur(history: ReadonlyArray<TransferRecord>): number {
+  const startOfDay = new Date();
+  startOfDay.setHours(0, 0, 0, 0);
+  const cutoff = startOfDay.getTime();
+  let sum = 0;
+  for (const tx of history) {
+    if (tx.timestamp < cutoff) continue;
+    // Internal swaps & rebalances don't leave the vault; only outbound payouts count.
+    if (tx.status === 'Swapped' || tx.status === 'Rebalanced') continue;
+    sum += tx.amountEur;
+  }
+  return Number(sum.toFixed(2));
+}
+
+const DEFAULT_SCHEDULED_PAYMENTS: ScheduledPayment[] = [
+  {
+    id: 'sched-payroll-fr',
+    label: 'Paris Payroll',
+    recipient: 'Atelier Lumiere SAS',
+    iban: 'FR76 3000 6000 0112 3456 7890 189',
+    bic: 'AGRIFRPPXXX',
+    amountEur: 1250,
+    frequency: 'monthly',
+    remittanceRef: 'PAYROLL-MONTHLY',
+    nextDueAt: Date.now() - 1000 * 60 * 5, // Ready to test immediately
+    enabled: true,
+  },
+  {
+    id: 'sched-invoice-nl',
+    label: 'Infra Retainer',
+    recipient: 'Nordic Vault B.V.',
+    iban: 'NL91 ABNA 0417 1643 00',
+    bic: 'ABNANL2AXXX',
+    amountEur: 480,
+    frequency: 'biweekly',
+    remittanceRef: 'INV-RETAINER',
+    nextDueAt: Date.now() + 1000 * 60 * 60 * 48,
+    enabled: true,
+  },
+];
+
+const DEFAULT_SWEEP_RULES: SweepRule[] = [
+  {
+    id: 'sweep-usdc-de',
+    label: 'USDC Excess → DE IBAN',
+    sourceAsset: 'USDC',
+    thresholdEur: 12000,
+    sweepPercent: 15,
+    targetDestinationId: 'dest-de-sepa',
+    targetIban: 'DE89 3704 0044 0532 0130 00',
+    targetRecipient: 'Elena Novak',
+    enabled: true,
+    autoTrigger: true,
+  },
+  {
+    id: 'sweep-btc-nl',
+    label: 'BTC Gains → NL IBAN',
+    sourceAsset: 'BTC',
+    thresholdEur: 30000,
+    sweepPercent: 10,
+    targetDestinationId: 'dest-nl-iban',
+    targetIban: 'NL91 ABNA 0417 1643 00',
+    targetRecipient: 'Nordic Vault B.V.',
+    enabled: true,
+    autoTrigger: true,
+  },
+];
 
 const DEFAULT_DESTINATIONS: PayoutDestination[] = [
   {
@@ -158,6 +406,7 @@ const DEFAULT_DESTINATIONS: PayoutDestination[] = [
     recipient: 'Elena Novak',
     defaultRail: 'sepa_instant',
     countryOrNetwork: 'Germany · SEPA',
+    bic: 'COBADEFFXXX',
   },
   {
     id: 'dest-nl-iban',
@@ -167,15 +416,36 @@ const DEFAULT_DESTINATIONS: PayoutDestination[] = [
     recipient: 'Nordic Vault B.V.',
     defaultRail: 'usdc_to_iban',
     countryOrNetwork: 'Netherlands · SEPA',
+    bic: 'ABNANL2AXXX',
   },
   {
-    id: 'dest-evm-cold',
-    label: 'Cold Vault (Base L2)',
-    type: 'wallet',
+    id: 'dest-fr-iban',
+    label: 'Paris Payroll (FR)',
+    type: 'iban',
+    address: 'FR76 3000 6000 0112 3456 7890 189',
+    recipient: 'Atelier Lumiere SAS',
+    defaultRail: 'sepa_instant',
+    countryOrNetwork: 'France · SEPA',
+    bic: 'AGRIFRPPXXX',
+  },
+];
+
+const DEFAULT_WALLETS: LinkedWallet[] = [
+  {
+    id: 'wal-base-1',
+    label: 'Treasury Multisig',
     address: '0x71C7656EC7ab88b098defB751B7401B5f6d8976F',
-    recipient: 'Treasury Multisig',
-    defaultRail: 'crypto_wallet',
-    countryOrNetwork: 'EVM · L2 Low Gas',
+    networkId: 'base',
+    connectionType: 'verified',
+    verifiedAt: Date.now() - 1000 * 60 * 60 * 24,
+  },
+  {
+    id: 'wal-btc-1',
+    label: 'BTC Cold Payout',
+    address: 'bc1qxy2kgdygjrsqtzq2n0yrf2493p83kkfjhx0wlh',
+    networkId: 'bitcoin',
+    connectionType: 'verified',
+    verifiedAt: Date.now() - 1000 * 60 * 60 * 12,
   },
 ];
 
@@ -197,44 +467,96 @@ const DEFAULT_HISTORY: TransferRecord[] = [
     amountEur: 1200,
     sourceAmount: 1298.7,
     sourceAsset: 'USDC',
-    feeEur: 1.44,
-    netEur: 1198.56,
+    feeEur: 1.68,
+    netEur: 1198.32,
     liveMode: false,
     status: 'Settled',
     refCode: 'NPX-8841A',
+    feeTierLabel: 'INSTANT',
+    bic: 'COBADEFFXXX',
+    bankName: 'Commerzbank AG',
   },
   {
     id: 'tx-seed-2',
     timestamp: Date.now() - 1000 * 60 * 52,
-    railId: 'sepa_instant',
-    railLabel: 'SEPA INSTANT',
-    recipient: 'Nordic Vault B.V.',
-    destinationMasked: maskDestination('NL91ABNA0417164300', 'iban'),
-    amountEur: 850,
-    sourceAmount: 850,
-    sourceAsset: 'EUR',
-    feeEur: 0.25,
-    netEur: 849.75,
+    railId: 'crypto_wallet',
+    railLabel: 'CRYPTO WALLET',
+    recipient: 'Treasury Multisig',
+    destinationMasked: maskDestination(
+      '0x71C7656EC7ab88b098defB751B7401B5f6d8976F',
+      'wallet',
+    ),
+    amountEur: 500,
+    sourceAmount: 541.13,
+    sourceAsset: 'USDC',
+    feeEur: 0.22,
+    netEur: 499.78,
     liveMode: false,
     status: 'Settled',
     refCode: 'NPX-8819F',
+    networkLabel: 'BASE L2',
   },
 ];
 
 export function loadState(): PersistedState {
+  const defaultState = (): PersistedState => ({
+    liveMode: false,
+    theme: 'obsidian',
+    layoutMode: 'deck',
+    chartTimeframe: '7D',
+    autoSweepMasterEnabled: true,
+    dailyCapEur: 15000,
+    priceAlerts: {
+      BTC: {...DEFAULT_PRICE_ALERTS.BTC},
+      ETH: {...DEFAULT_PRICE_ALERTS.ETH},
+      USDC: {...DEFAULT_PRICE_ALERTS.USDC},
+    },
+    balances: {...DEFAULT_BALANCES},
+    destinations: DEFAULT_DESTINATIONS.map((d) => ({...d})),
+    linkedWallets: DEFAULT_WALLETS.map((w) => ({...w})),
+    sweepRules: DEFAULT_SWEEP_RULES.map((s) => ({...s})),
+    scheduledPayments: DEFAULT_SCHEDULED_PAYMENTS.map((s) => ({...s})),
+    history: DEFAULT_HISTORY.map((h) => ({...h})),
+  });
   try {
     const raw = window.localStorage.getItem(STORAGE_KEY);
-    if (!raw) {
-      return {
-        liveMode: false,
-        balances: {...DEFAULT_BALANCES},
-        destinations: DEFAULT_DESTINATIONS.map((d) => ({...d})),
-        history: DEFAULT_HISTORY.map((h) => ({...h})),
-      };
-    }
+    if (!raw) return defaultState();
     const parsed = JSON.parse(raw) as Partial<PersistedState>;
+    const rawRules =
+      Array.isArray(parsed.sweepRules)
+        ? parsed.sweepRules
+        : DEFAULT_SWEEP_RULES.map((s) => ({...s}));
+    const sweepRules = rawRules.map((r) => ({
+      ...r,
+      autoTrigger: typeof r.autoTrigger === 'boolean' ? r.autoTrigger : true,
+    }));
+    const theme: ThemeMode = parsed.theme === 'champagne' ? 'champagne' : 'obsidian';
+    const layoutMode: LayoutMode = parsed.layoutMode === 'compact' ? 'compact' : 'deck';
+    const chartTimeframe: ChartTimeframe =
+      parsed.chartTimeframe === '24H' || parsed.chartTimeframe === '30D'
+        ? parsed.chartTimeframe
+        : '7D';
+    const dailyCapEur =
+      typeof parsed.dailyCapEur === 'number' && Number.isFinite(parsed.dailyCapEur)
+        ? Math.min(100000, Math.max(1000, parsed.dailyCapEur))
+        : 15000;
     return {
       liveMode: Boolean(parsed.liveMode),
+      theme,
+      layoutMode,
+      chartTimeframe,
+      autoSweepMasterEnabled:
+        typeof parsed.autoSweepMasterEnabled === 'boolean'
+          ? parsed.autoSweepMasterEnabled
+          : true,
+      dailyCapEur,
+      pinHash: typeof parsed.pinHash === 'string' ? parsed.pinHash : undefined,
+      pinSalt: typeof parsed.pinSalt === 'string' ? parsed.pinSalt : undefined,
+      priceAlerts: {
+        BTC: parsed.priceAlerts?.BTC ?? {...DEFAULT_PRICE_ALERTS.BTC},
+        ETH: parsed.priceAlerts?.ETH ?? {...DEFAULT_PRICE_ALERTS.ETH},
+        USDC: parsed.priceAlerts?.USDC ?? {...DEFAULT_PRICE_ALERTS.USDC},
+      },
       balances: {
         EUR: Number(parsed.balances?.EUR ?? DEFAULT_BALANCES.EUR),
         USDC: Number(parsed.balances?.USDC ?? DEFAULT_BALANCES.USDC),
@@ -245,17 +567,19 @@ export function loadState(): PersistedState {
         Array.isArray(parsed.destinations) && parsed.destinations.length > 0
           ? parsed.destinations
           : DEFAULT_DESTINATIONS.map((d) => ({...d})),
+      linkedWallets: Array.isArray(parsed.linkedWallets)
+        ? parsed.linkedWallets
+        : DEFAULT_WALLETS.map((w) => ({...w})),
+      sweepRules,
+      scheduledPayments: Array.isArray(parsed.scheduledPayments)
+        ? parsed.scheduledPayments
+        : DEFAULT_SCHEDULED_PAYMENTS.map((s) => ({...s})),
       history: Array.isArray(parsed.history)
         ? parsed.history
         : DEFAULT_HISTORY.map((h) => ({...h})),
     };
   } catch {
-    return {
-      liveMode: false,
-      balances: {...DEFAULT_BALANCES},
-      destinations: DEFAULT_DESTINATIONS.map((d) => ({...d})),
-      history: DEFAULT_HISTORY.map((h) => ({...h})),
-    };
+    return defaultState();
   }
 }
 
@@ -309,9 +633,15 @@ export function formatTimeAgo(timestamp: number): string {
 
 export function makeRefCode(): string {
   const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  const buf = new Uint8Array(5);
+  if (typeof crypto !== 'undefined' && crypto.getRandomValues) {
+    crypto.getRandomValues(buf);
+  } else {
+    for (let i = 0; i < 5; i++) buf[i] = Math.floor(Math.random() * 256);
+  }
   let out = 'NPX-';
   for (let i = 0; i < 5; i++) {
-    out += chars[Math.floor(Math.random() * chars.length)];
+    out += chars[buf[i] % chars.length];
   }
   return out;
 }
