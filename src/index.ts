@@ -17,6 +17,40 @@ import {
   validateIban,
   type ValidationResult,
 } from './iban.ts';
+import type {User} from 'firebase/auth';
+import {
+  clearAuditEventsCloud,
+  deleteStandingOrderDoc,
+  pullCloudSnapshot,
+  pushAuditEventDoc,
+  pushLocalSnapshotToCloud,
+  recordStandingOrderExecutionDoc,
+  signInWithGoogle,
+  signOutAccount,
+  subscribeAuth,
+  upsertPayoutDoc,
+  upsertStandingOrderDoc,
+} from './cloudSync.ts';
+import {
+  cancelGatewayPayout,
+  createStandingOrderOnGateway,
+  deleteStandingOrderOnGateway,
+  fetchGatewayPayoutStatus,
+  fetchIbanGatewayStatus,
+  submitIbanPayoutToGateway,
+  updateStandingOrderOnGateway,
+  validateIbanWithGateway,
+  type GatewayRail,
+} from './ibanGatewayService.ts';
+import {
+  buildBatchPain001Xml,
+  buildMonthlyStatementCsv,
+  buildMonthlyStatementHtml,
+  computeMonthlyStatementSummary,
+  formatMonthLabel,
+  getAvailableStatementMonths,
+  toMonthKey,
+} from './statementPack.ts';
 import {getStrings, type UiStrings} from './i18n.ts';
 import {
   runMonteCarloSimulation,
@@ -32,9 +66,29 @@ import {
   getFallbackSignals,
   simulateMicroFxTick,
 } from './rates.ts';
+import {
+  buildEasyPayoutDestination,
+  removeEasyDestination,
+  setDefaultEasyDestination,
+  sortEasyDestinations,
+  upsertEasyDestination,
+} from './easyPayouts.ts';
+import {
+  ASSET_NETWORK_COMPAT,
+  buildWalletLinkRecord,
+  getVaultDepositAddress,
+  receiveIbanFiatApi,
+  recordCryptoDepositApi,
+  submitCryptoPayoutApi,
+} from './cryptoModule.ts';
+import {BankingViewController} from './bankingView.ts';
+import {MobileViewController, type MobileActions} from './mobileView.ts';
 import {ReceiptCard3D} from './receiptCard3D.ts';
 import {RibbonChart3D} from './ribbonChart3D.ts';
+import {SpatialEnvironment} from './spatialEnvironment.ts';
+import {SpatialPanels3D} from './spatialPanels3D.ts';
 import {
+  buildAuditCsv,
   buildIso20022Xml,
   buildLedgerCsv,
   buildPrintableReceiptHtml,
@@ -72,20 +126,42 @@ import {
 import {applyXbTheme, getPalette, type ThemePalette} from './theme.ts';
 import type {
   AssetSymbol,
+  Balances,
   ChartTimeframe,
   CryptoNetworkId,
   FeeTierId,
   FiatCurrency,
+  FraudGuardEvent,
+  FraudGuardSeverity,
   FxRates,
+  GatewayPayoutStatus,
   LedgerFilter,
   LinkedWallet,
   RailId,
   ScheduledPayment,
   ScheduleFrequency,
+  StandingOrderExecution,
+  StandingOrderRail,
   SweepRule,
+  ThemeMode,
   TradingSignal,
   TransferRecord,
 } from './types.ts';
+import {
+  DEFAULT_STRIPE_EMAIL,
+  createStripeCheckout,
+  createStripeConnectedAccount,
+  createStripeProduct,
+  fetchStripeBackendStatus,
+  listStripeProducts,
+  mountEmbeddedCheckoutForm,
+  requestStripeOnboardingLink,
+  requestStripePortalOrSubscribe,
+  retrieveStripeConnectedAccount,
+  validateStripeDestination,
+  type StripeAccountSummary,
+  type StripeProduct,
+} from './stripeService.ts';
 import {
   CRYPTO_NETWORKS,
   connectBrowserWallet,
@@ -123,6 +199,10 @@ class NeuralPayScene extends xb.Script {
   private vault!: NeuralVault;
   private ribbonChart!: RibbonChart3D;
   private receiptCard!: ReceiptCard3D;
+  private spatialStage!: SpatialEnvironment;
+  private spatialPanels!: SpatialPanels3D;
+  private mobileView?: MobileViewController;
+  private bankingView?: BankingViewController;
   private hemiLight!: THREE.HemisphereLight;
   private keyLight!: THREE.DirectionalLight;
   private pmremEnv?: THREE.WebGLRenderTarget;
@@ -154,6 +234,37 @@ class NeuralPayScene extends xb.Script {
   private pinUnlockValue = '';
   private addScheduleOpen = false;
   private scheduleDraftFreq: ScheduleFrequency = 'monthly';
+  private scheduleDraftRail: StandingOrderRail = 'sepa_instant';
+  private scheduleDraftDayOfMonth = 1;
+  private standingOrdersRunning = false;
+
+  // Standing order edit modal & retry queue draft state
+  private editingOrderId: string | null = null;
+  private editOrderLabel = '';
+  private editOrderRecipient = '';
+  private editOrderIban = '';
+  private editOrderBic = '';
+  private editOrderAmount = '0';
+  private editOrderFreq: ScheduleFrequency = 'monthly';
+  private editOrderRail: StandingOrderRail = 'sepa_instant';
+  private editOrderCurrency: FiatCurrency = 'EUR';
+  private editOrderDayOfMonth = 1;
+  private editOrderRef = '';
+
+  // Cloud auth & sync state
+  private cloudUser: User | null = null;
+  private cloudSyncing = false;
+  private cloudLastSyncedAt = 0;
+  private authUnsub?: () => void;
+  private cloudStatusText!: xb.UIText;
+  private cloudSignInBtn!: xb.UIButton;
+  private cloudSyncNowBtn!: xb.UIButton;
+  private cloudSignOutBtn!: xb.UIButton;
+
+  // Monthly statement pack state
+  private selectedStatementMonth = toMonthKey(Date.now());
+  private statementMonthText!: xb.UIText;
+  private statementSummaryText!: xb.UIText;
 
   private amountEur = 1000;
   private destinationValue = 'DE89 3704 0044 0532 0130 00';
@@ -229,6 +340,9 @@ class NeuralPayScene extends xb.Script {
   private mcVolScale = 1.0;
   private mcShowBacktest = true;
   private mcResult: MonteCarloResult | null = null;
+  private mcCompareEnabled = false;
+  private mcComparePresetId = 'balanced';
+  private mcCompareResult: MonteCarloResult | null = null;
 
   // Signals & Monte Carlo tab refs
   private signalsSubTabBtns: Record<SignalsSubTab, xb.UIButton> =
@@ -248,6 +362,13 @@ class NeuralPayScene extends xb.Script {
   private mcProfitBar!: xb.UIProgress;
   private mcBacktestToggle!: xb.UIToggle;
   private mcBacktestText!: xb.UIText;
+  private mcCompareToggle!: xb.UIToggle;
+  private mcComparePresetBtn!: xb.UIButton;
+  private mcComparePanel!: xb.UIPanel;
+  private mcCompareHeaderText!: xb.UIText;
+  private mcCompareRowAText!: xb.UIText;
+  private mcCompareRowBText!: xb.UIText;
+  private mcCompareDeltaText!: xb.UIText;
   private mcMetaText!: xb.UIText;
   private signalChipBtns: Record<Exclude<AssetSymbol, 'EUR'>, xb.UIButton> =
     {} as Record<Exclude<AssetSymbol, 'EUR'>, xb.UIButton>;
@@ -285,6 +406,8 @@ class NeuralPayScene extends xb.Script {
   private sweepAssetDropdown!: xb.UIDropdown;
   private sweepMasterToggle!: xb.UIToggle;
   private payrollListPanel!: xb.UIPanel;
+  private payrollRetryQueuePanel!: xb.UIPanel;
+  private payrollExecHistoryPanel!: xb.UIPanel;
   private payrollEditorPanel!: xb.UIPanel;
   private payrollStatusText!: xb.UIText;
   private taxReserveToggle!: xb.UIToggle;
@@ -299,6 +422,21 @@ class NeuralPayScene extends xb.Script {
   private walletStatusText!: xb.UIText;
   private connectWalletBtn!: xb.UIButton;
   private ibansListPanel!: xb.UIPanel;
+  private stripeStatusText!: xb.UIText;
+  private stripeAccountText!: xb.UIText;
+  private stripeActionBtn!: xb.UIButton;
+  private stripeProdToggleBtn!: xb.UIButton;
+  private stripeProdFormPanel!: xb.UIPanel;
+  private stripeProdNameInput!: xb.UITextInput;
+  private stripeProdPriceInput!: xb.UITextInput;
+  private stripeProductsListPanel!: xb.UIPanel;
+  private stripeProdNameValue = '';
+  private stripeProdPriceValue = '49';
+  private stripeAddProductOpen = false;
+  private stripeProducts: StripeProduct[] = [];
+  private stripeBackendReachable = false;
+  private stripeBackendConfigured = false;
+  private stripeAccountInfo: StripeAccountSummary | null = null;
 
   // Chart floating caption card refs
   private chartCaptionTitle!: xb.UIText;
@@ -362,6 +500,9 @@ class NeuralPayScene extends xb.Script {
   private fxPollTimer = 0;
   private scheduleTimer = 0;
   private autoRebalanceTimer = 0;
+  private gatewayPollTimer = 0;
+  private gatewayMode: 'sandbox' | 'live' | 'offline' = 'offline';
+  private gatewayStatusText!: xb.UIText;
   private statusBanner = 'Ready · ISO 13616 check active. Simulated local settlement.';
   private statusBannerColor = '';
 
@@ -375,8 +516,8 @@ class NeuralPayScene extends xb.Script {
 
   init() {
     applyXbTheme(this.state.theme);
-    this.layoutBaseY = xb.user.height - 0.1;
-    this.layoutBaseZ = -1.18;
+    this.layoutBaseY = xb.user.height - 0.08;
+    this.layoutBaseZ = -1.26;
     this.statusBannerColor = this.p.textMuted;
 
     this.setupLightingAndEnvironment();
@@ -386,6 +527,856 @@ class NeuralPayScene extends xb.Script {
     this.syncAllUi();
 
     void this.refreshLiveMarketData(false);
+    void this.refreshStripeBackendStatus();
+    void this.refreshIbanGatewayStatus();
+
+    this.authUnsub = subscribeAuth((user) => {
+      this.cloudUser = user;
+      this.refreshCloudUI();
+      this.mobileView?.sync();
+      this.bankingView?.sync();
+      if (user && user.emailVerified) {
+        void this.syncWithCloud('auto');
+      }
+    });
+
+    this.setupMobileView();
+  }
+
+  private setupMobileView() {
+    const sharedActions: MobileActions = {
+      getSnapshot: () => ({
+        theme: this.state.theme,
+        locale: this.state.locale,
+        liveMode: this.state.liveMode,
+        balances: this.state.balances,
+        treasuryBalances: this.state.treasuryBalances,
+        rates: this.rates,
+        signals: this.signals,
+        chartTimeframe: this.state.chartTimeframe,
+        activeRailId: this.activeRailId,
+        activeFeeTierId: this.activeFeeTierId,
+        activeNetworkId: this.activeNetworkId,
+        activePayoutCurrency: this.activePayoutCurrency,
+        amountEur: this.amountEur,
+        destinationValue: this.destinationValue,
+        recipientValue: this.recipientValue,
+        bicOverride: this.bicOverride,
+        remittanceValue: this.remittanceValue,
+        dailyCapEur: this.state.dailyCapEur,
+        history: this.state.history,
+        auditLog: this.state.auditLog,
+        scheduledPayments: this.state.scheduledPayments,
+        destinations: this.state.destinations,
+        stripeProducts: this.stripeProducts,
+        stripeAccountId: this.state.stripeAccountId,
+        stripeBackendConfigured: this.stripeBackendConfigured,
+        gatewayMode: this.gatewayMode,
+        cloudUserEmail: this.cloudUser?.email ?? null,
+        cloudSyncing: this.cloudSyncing,
+        cloudLastSyncedAt: this.cloudLastSyncedAt,
+        statusBanner: this.statusBanner,
+        statusBannerColor: this.statusBannerColor,
+        selectedStatementMonth: this.selectedStatementMonth,
+        pendingAuth: this.pendingAuth
+          ? {
+              code: this.pendingAuth.code,
+              hash: this.pendingAuth.hash,
+              bic: this.pendingAuth.bic,
+              bankName: this.pendingAuth.bankName,
+              remittanceRef: this.pendingAuth.remittanceRef,
+              amountEur: computeQuote(
+                getRail(this.activeRailId),
+                this.amountEur,
+                this.rates,
+                this.activeFeeTierId,
+                this.activeNetworkId,
+              ).netEur,
+              destinationMasked: maskDestination(
+                this.validation.normalized || this.destinationValue,
+                'iban',
+              ),
+            }
+          : null,
+        availableStatementMonths: getAvailableStatementMonths(
+          this.state.history,
+          this.state.standingOrderExecutions,
+        ),
+        hasVaultPin: Boolean(this.state.pinHash && this.state.pinSalt),
+        pinLocked: this.pinLocked,
+        autoSweepMasterEnabled: this.state.autoSweepMasterEnabled,
+        sweepRules: this.state.sweepRules,
+        taxReserveEnabled: this.state.taxReserveEnabled,
+        taxReservePct: this.state.taxReservePct,
+        taxReserveEur: this.state.taxReserveEur,
+        autoRebalanceEnabled: this.state.autoRebalanceEnabled,
+        autoRebalancePresetId: this.state.autoRebalancePresetId,
+        stripeEmail: this.state.stripeEmail || DEFAULT_STRIPE_EMAIL,
+        linkedWallets: this.state.linkedWallets,
+      }),
+      toggleTheme: () => this.toggleTheme(),
+      toggleLocale: () => this.toggleLocale(),
+      setLiveMode: (live) => {
+        this.liveToggle.checked = live;
+        this.handleLiveModeToggle(live);
+      },
+      convertTreasury: (dir) => this.convertTreasury(dir),
+      selectRail: (railId) => {
+        this.activeRailId = railId;
+        this.cancelPendingAuth();
+        this.syncRailUI(true);
+        this.refreshValidation();
+        this.refreshQuote();
+      },
+      setPayoutCurrency: (curr) => {
+        this.activePayoutCurrency = curr;
+        this.refreshPayoutCurrencyUI();
+        this.refreshQuote();
+      },
+      setAmountEur: (amount) => {
+        this.amountEur = amount;
+        this.amountSlider.value = Math.min(25000, Math.max(50, amount));
+        this.cancelPendingAuth();
+        this.refreshQuote();
+      },
+      setDestination: (val) => {
+        this.destinationValue = val;
+        this.destInput.value = val;
+        this.cancelPendingAuth();
+        this.refreshValidation();
+      },
+      setRecipient: (val) => {
+        this.recipientValue = val;
+        this.recipientInput.value = val;
+        this.cancelPendingAuth();
+      },
+      setBic: (val) => {
+        this.bicOverride = val;
+        this.bicInput.value = val;
+        this.cancelPendingAuth();
+      },
+      setRemittance: (val) => {
+        this.remittanceValue = val;
+        this.remittanceInput.value = val;
+        this.cancelPendingAuth();
+      },
+      submitPayout: async () => {
+        await this.handlePrimarySendClick();
+      },
+      executeQuickSwap: (from, to, amountEur) => {
+        this.swapFromAsset = from;
+        this.swapToAsset = to;
+        this.swapAmountEur = Math.max(10, amountEur);
+        this.executeSwap();
+      },
+      refreshMarkets: async () => {
+        await this.refreshLiveMarketData(true);
+      },
+      setTimeframe: (tf) => {
+        this.state.chartTimeframe = tf;
+        saveState(this.state);
+        void this.refreshSignalsForTimeframe(tf);
+      },
+      exportCsv: () => this.exportLedgerCsv(),
+      exportXml: () => this.exportLatestIsoXml(),
+      exportStatementCsv: () => this.exportMonthlyCsv(),
+      exportStatementXml: () => this.exportMonthlyPain001(),
+      exportStatementHtml: () => this.exportMonthlyFullPack(),
+      stripeCheckout: async (prod) => {
+        await this.handleStripeCheckout(prod);
+      },
+      stripeSubscribe: async () => {
+        await this.handleStripeLinkAction('subscribe');
+      },
+      cloudSignIn: async () => {
+        await this.handleGoogleSignIn();
+      },
+      cloudSignOut: async () => {
+        await this.handleGoogleSignOut();
+      },
+      cloudSync: async () => {
+        await this.syncWithCloud('manual');
+      },
+      toggleOrderEnabled: (orderId) => {
+        const ord = this.state.scheduledPayments.find((o) => o.id === orderId);
+        if (!ord) return;
+        ord.enabled = !ord.enabled;
+        saveState(this.state);
+        if (this.cloudUser) void upsertStandingOrderDoc(this.cloudUser, ord);
+        this.rebuildPayrollList();
+      },
+      retryOrder: async (orderId) => {
+        await this.runDueSchedules(true, orderId);
+      },
+      loadDestinationToSend: (dest) => {
+        this.destinationValue = dest.address;
+        this.recipientValue = dest.recipient;
+        this.destInput.value = dest.address;
+        this.recipientInput.value = dest.recipient;
+        this.activeRailId =
+          dest.defaultRail === 'crypto_swap' || dest.defaultRail === 'rebalance'
+            ? dest.type === 'stripe'
+              ? 'stripe_connect'
+              : dest.type === 'wallet'
+                ? 'crypto_wallet'
+                : 'sepa_instant'
+            : dest.defaultRail;
+        if (dest.bic) {
+          this.bicOverride = dest.bic;
+          this.bicInput.value = dest.bic;
+        }
+        this.syncRailUI(false);
+        this.refreshValidation();
+        this.refreshQuote();
+      },
+      addDestination: (draft, loadNow) => {
+        const res = buildEasyPayoutDestination(draft);
+        if (!res.ok || !res.destination) {
+          return {ok: false, error: res.error || 'Invalid payout destination.'};
+        }
+        this.state.destinations = upsertEasyDestination(this.state.destinations, res.destination);
+        saveState(this.state);
+        this.rebuildSavedIbans();
+        if (loadNow) {
+          const d = res.destination;
+          this.destinationValue = d.address;
+          this.recipientValue = d.recipient;
+          this.destInput.value = d.address;
+          this.recipientInput.value = d.recipient;
+          this.activeRailId = d.defaultRail;
+          if (d.bic) {
+            this.bicOverride = d.bic;
+            this.bicInput.value = d.bic;
+          }
+          this.syncRailUI(false);
+          this.refreshValidation();
+          this.refreshQuote();
+        }
+        soundFx.playTick(760);
+        this.setActionStatus(`Saved Easy Payout destination "${res.destination.label}".`, this.p.emerald);
+        return {ok: true};
+      },
+      setDefaultDestination: (id) => {
+        this.state.destinations = setDefaultEasyDestination(this.state.destinations, id);
+        saveState(this.state);
+        this.rebuildSavedIbans();
+        soundFx.playTick(700);
+        const found = this.state.destinations.find((d) => d.id === id);
+        if (found) {
+          this.setActionStatus(`Pinned "${found.label}" as default payout destination.`, this.p.emerald);
+        }
+      },
+      deleteDestination: (id) => {
+        this.state.destinations = removeEasyDestination(this.state.destinations, id);
+        saveState(this.state);
+        this.rebuildSavedIbans();
+        soundFx.playTick(480);
+        this.setActionStatus('Removed saved payout destination.', this.p.textMuted);
+      },
+      confirmLiveAuth: (code) => {
+        this.authCodeInputValue = code.replace(/\D/g, '').slice(0, 6);
+        this.authCodeInput.value = this.authCodeInputValue;
+        this.confirmLiveAuthorization();
+      },
+      cancelLiveAuth: () => {
+        this.cancelPendingAuth();
+        this.setActionStatus('Live IBAN authorization cancelled.', this.p.textMuted);
+      },
+      setFeeTier: (tier) => {
+        this.activeFeeTierId = tier;
+        this.feeTierDropdown.value = tier;
+        this.cancelPendingAuth();
+        soundFx.playTick(620);
+        this.refreshQuote();
+        this.bankingView?.sync();
+      },
+      setCryptoNetwork: (network) => {
+        this.activeNetworkId = network;
+        this.networkDropdown.value = network;
+        const net = getCryptoNetwork(network);
+        this.vault.setRailVisual(1, net.accentColor, this.state.liveMode);
+        this.sendButton.style.backgroundColor = net.accentColor;
+        soundFx.playTick(640);
+        this.refreshValidation();
+        this.refreshQuote();
+        this.bankingView?.sync();
+      },
+      setStatementMonth: (monthKey) => {
+        this.selectedStatementMonth = monthKey;
+        this.refreshStatementPackUI();
+        this.bankingView?.sync();
+      },
+      downloadReceipt: (tx) => {
+        const html = buildPrintableReceiptHtml(tx, this.state.theme);
+        downloadTextFile(
+          `neuralpay-receipt-${tx.refCode}.html`,
+          html,
+          'text/html;charset=utf-8',
+        );
+        soundFx.playTick(760);
+        this.setActionStatus(`Downloaded receipt ${tx.refCode}.`, this.p.emerald);
+      },
+      downloadTxXml: (tx) => {
+        const xml =
+          tx.isoXmlPayload ||
+          buildIso20022Xml({
+            msgId: `NPXMSG-${tx.timestamp}`,
+            endToEndId: tx.refCode,
+            debtorName: 'NeuralPay XR Vault',
+            debtorIban: VAULT_DEBTOR_IBAN,
+            creditorName: tx.recipient,
+            creditorIban: tx.destinationMasked.replace(/\s+/g, ''),
+            creditorBic: tx.bic || 'SEPAXX22XXX',
+            amountEur: tx.netEur,
+            remittanceInfo: tx.remittanceRef || tx.refCode,
+            executionDateIso: new Date(tx.timestamp).toISOString().slice(0, 10),
+            serviceLevel: 'SEPA',
+          });
+        downloadTextFile(
+          `neuralpay-pain001-${tx.refCode}.xml`,
+          xml,
+          'application/xml;charset=utf-8',
+        );
+        soundFx.playTick(760);
+        this.setActionStatus(`Downloaded ISO 20022 XML for ${tx.refCode}.`, this.p.emerald);
+      },
+      setDailyCap: (capEur) => {
+        const safe = Math.min(50000, Math.max(1000, Math.round(capEur)));
+        this.state.dailyCapEur = safe;
+        saveState(this.state);
+        this.refreshSecurityUI();
+        this.setActionStatus(`Daily payout cap updated to ${formatEur(safe)}.`, this.p.emerald);
+      },
+      saveVaultPin: async (pin) => {
+        const clean = pin.trim();
+        if (!/^\d{4}$/.test(clean)) {
+          return {ok: false, error: 'Vault PIN must be exactly 4 digits.'};
+        }
+        const salt = generatePinSalt();
+        const hash = await hashPinWithSalt(clean, salt);
+        this.state.pinSalt = salt;
+        this.state.pinHash = hash;
+        this.pinLocked = false;
+        saveState(this.state);
+        soundFx.playSettlement();
+        this.refreshSecurityUI();
+        this.syncCenterModeVisibility();
+        this.setActionStatus('4-digit Vault PIN saved (salted SHA-256).', this.p.emerald);
+        return {ok: true};
+      },
+      lockVault: () => {
+        if (!this.state.pinHash || !this.state.pinSalt) return;
+        this.pinLocked = true;
+        soundFx.playTick(480);
+        this.refreshSecurityUI();
+        this.syncCenterModeVisibility();
+        this.setActionStatus('Vault locked. Enter your 4-digit PIN to resume payouts.', this.p.amber);
+      },
+      unlockVault: async (pin) => {
+        if (!this.state.pinHash || !this.state.pinSalt) {
+          this.pinLocked = false;
+          return {ok: true};
+        }
+        const attempt = pin.trim();
+        if (!/^\d{4}$/.test(attempt)) {
+          return {ok: false, error: 'Enter exactly 4 digits.'};
+        }
+        const hashed = await hashPinWithSalt(attempt, this.state.pinSalt);
+        if (hashed !== this.state.pinHash) {
+          soundFx.playError();
+          this.recordAuditEvent('FG-007', 'LOCK', 'PIN Unlock', 'Incorrect 4-digit vault PIN entered');
+          return {ok: false, error: 'Incorrect PIN. Please try again.'};
+        }
+        this.pinLocked = false;
+        soundFx.playSettlement();
+        this.syncCenterModeVisibility();
+        this.refreshSecurityUI();
+        this.setActionStatus('Vault unlocked. Payouts enabled.', this.p.emerald);
+        return {ok: true};
+      },
+      clearVaultPin: () => {
+        this.state.pinHash = undefined;
+        this.state.pinSalt = undefined;
+        this.pinLocked = false;
+        saveState(this.state);
+        soundFx.playTick(520);
+        this.refreshSecurityUI();
+        this.syncCenterModeVisibility();
+        this.setActionStatus('Vault PIN removed.', this.p.textMuted);
+      },
+      saveStandingOrder: async (draft) => {
+        const label = draft.label.trim();
+        const recipient = draft.recipient.trim();
+        const ibanCheck = validateIban(draft.iban);
+        if (label.length < 2) return {ok: false, error: 'Enter a short order label.'};
+        if (recipient.length < 2) return {ok: false, error: 'Enter a recipient name.'};
+        if (!ibanCheck.valid) return {ok: false, error: ibanCheck.message};
+        const bank = lookupBankByIban(ibanCheck.normalized);
+        const cleanBic = (draft.bic || '').replace(/\s+/g, '').toUpperCase() || bank.bic;
+        if (!validateBic(cleanBic)) {
+          return {ok: false, error: 'BIC / SWIFT must be 8 or 11 valid ISO 9362 characters.'};
+        }
+        if (!Number.isFinite(draft.amountEur) || draft.amountEur < 10) {
+          return {ok: false, error: 'Amount must be at least €10.'};
+        }
+        const refClean = sanitizeReferenceText(draft.remittanceRef || 'STANDING-ORDER', 35);
+        const existing = draft.id
+          ? this.state.scheduledPayments.find((o) => o.id === draft.id)
+          : undefined;
+        if (existing) {
+          existing.label = label;
+          existing.recipient = recipient;
+          existing.iban = ibanCheck.formatted;
+          existing.bic = cleanBic;
+          existing.amountEur = Number(draft.amountEur.toFixed(2));
+          existing.frequency = draft.frequency;
+          existing.rail = draft.rail;
+          existing.remittanceRef = refClean;
+          existing.lastValidationStatus = 'verified';
+          existing.lastValidationAt = Date.now();
+          existing.lastValidationNote = `Updated & verified · ${bank.bankName}`;
+          existing.retryQueued = false;
+          existing.retryCount = 0;
+          existing.lastError = '';
+          existing.nextRetryAt = 0;
+          saveState(this.state);
+          if (this.cloudUser) void upsertStandingOrderDoc(this.cloudUser, existing);
+          void updateStandingOrderOnGateway(existing.id, {
+            label: existing.label,
+            recipient: existing.recipient,
+            iban: ibanCheck.normalized,
+            bic: existing.bic,
+            amount: existing.amountEur,
+            currency: existing.currency || 'EUR',
+            rail: existing.rail || 'sepa_instant',
+            reference: existing.remittanceRef,
+            enabled: existing.enabled,
+          });
+          this.rebuildPayrollList();
+          this.setActionStatus(`Updated standing order "${existing.label}".`, this.p.emerald);
+          return {ok: true};
+        }
+        const created: ScheduledPayment = {
+          id: `so-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+          label,
+          recipient,
+          iban: ibanCheck.formatted,
+          bic: cleanBic,
+          amountEur: Number(draft.amountEur.toFixed(2)),
+          frequency: draft.frequency,
+          rail: draft.rail,
+          currency: 'EUR',
+          remittanceRef: refClean,
+          nextDueAt: Date.now() + 7 * 86_400_000,
+          enabled: true,
+          lastValidationStatus: 'verified',
+          lastValidationAt: Date.now(),
+          lastValidationNote: `Verified · ${bank.bankName}`,
+          executionCount: 0,
+        };
+        this.state.scheduledPayments = [created, ...this.state.scheduledPayments];
+        saveState(this.state);
+        if (this.cloudUser) void upsertStandingOrderDoc(this.cloudUser, created);
+        void createStandingOrderOnGateway({
+          label: created.label,
+          recipient: created.recipient,
+          iban: ibanCheck.normalized,
+          bic: created.bic,
+          amount: created.amountEur,
+          currency: 'EUR',
+          rail: created.rail || 'sepa_instant',
+          dayOfMonth: 1,
+          reference: created.remittanceRef,
+        });
+        this.rebuildPayrollList();
+        this.setActionStatus(`Created standing order "${created.label}".`, this.p.emerald);
+        return {ok: true};
+      },
+      deleteStandingOrder: (id) => {
+        this.state.scheduledPayments = this.state.scheduledPayments.filter((o) => o.id !== id);
+        saveState(this.state);
+        if (this.cloudUser) void deleteStandingOrderDoc(this.cloudUser, id);
+        this.rebuildPayrollList();
+        this.setActionStatus('Deleted standing order.', this.p.textMuted);
+      },
+      setTaxReserveEnabled: (enabled) => {
+        this.state.taxReserveEnabled = enabled;
+        saveState(this.state);
+        this.setActionStatus(
+          enabled ? `Tax reserve enabled (${this.state.taxReservePct}%).` : 'Tax reserve paused.',
+          enabled ? this.p.emerald : this.p.textMuted,
+        );
+      },
+      setTaxReservePct: (pct) => {
+        const clamped = Math.min(45, Math.max(5, Math.round(pct)));
+        this.state.taxReservePct = clamped;
+        saveState(this.state);
+        this.setActionStatus(`Tax reserve split set to ${clamped}%.`, this.p.emerald);
+      },
+      setAutoRebalanceEnabled: (enabled) => {
+        this.state.autoRebalanceEnabled = enabled;
+        saveState(this.state);
+        this.setActionStatus(
+          enabled ? 'Auto-rebalance enabled.' : 'Auto-rebalance paused.',
+          enabled ? this.p.emerald : this.p.textMuted,
+        );
+      },
+      setAutoRebalancePreset: (presetId) => {
+        this.state.autoRebalancePresetId = presetId;
+        this.activeRebalanceId = presetId;
+        saveState(this.state);
+        this.setActionStatus('Updated rebalance preset.', this.p.emerald);
+      },
+      runRebalanceNow: () => {
+        this.activeRebalanceId = this.state.autoRebalancePresetId;
+        this.executeRebalance();
+      },
+      setAutoSweepMaster: (enabled) => {
+        this.state.autoSweepMasterEnabled = enabled;
+        saveState(this.state);
+        this.rebuildSweepsList();
+        this.setActionStatus(
+          enabled ? 'Auto-sweep automation armed.' : 'Auto-sweep automation paused.',
+          enabled ? this.p.emerald : this.p.textMuted,
+        );
+      },
+      addSweepRule: (draft) => {
+        const dest = this.state.destinations.find((d) => d.id === draft.targetDestinationId);
+        if (!dest) return {ok: false, error: 'Select a destination account for swept funds.'};
+        if (draft.label.trim().length < 2) return {ok: false, error: 'Enter a rule label.'};
+        if (!Number.isFinite(draft.thresholdEur) || draft.thresholdEur < 50) {
+          return {ok: false, error: 'Threshold must be at least €50.'};
+        }
+        const pct = Math.min(100, Math.max(5, Math.round(draft.sweepPercent)));
+        const rule = {
+          id: `sweep-${Date.now().toString(36)}`,
+          label: draft.label.trim(),
+          sourceAsset: draft.sourceAsset,
+          thresholdEur: Math.round(draft.thresholdEur),
+          sweepPercent: pct,
+          targetDestinationId: dest.id,
+          targetIban: dest.address,
+          targetRecipient: dest.recipient,
+          enabled: true,
+          autoTrigger: draft.autoTrigger,
+        };
+        this.state.sweepRules = [rule, ...this.state.sweepRules].slice(0, 6);
+        saveState(this.state);
+        this.rebuildSweepsList();
+        this.setActionStatus(`Added auto-sweep rule "${rule.label}".`, this.p.emerald);
+        return {ok: true};
+      },
+      toggleSweepRule: (id, field) => {
+        const r = this.state.sweepRules.find((x) => x.id === id);
+        if (!r) return;
+        r[field] = !r[field];
+        saveState(this.state);
+        this.rebuildSweepsList();
+        this.bankingView?.sync();
+      },
+      deleteSweepRule: (id) => {
+        this.state.sweepRules = this.state.sweepRules.filter((r) => r.id !== id);
+        saveState(this.state);
+        this.rebuildSweepsList();
+        this.setActionStatus('Deleted auto-sweep rule.', this.p.textMuted);
+      },
+      runAutoSweepsNow: () => {
+        this.runAutoSweeps(true, false);
+        this.bankingView?.sync();
+      },
+      createStripeAccount: async (name, email) => {
+        const cleanEmail = email.trim().toLowerCase();
+        if (!/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(cleanEmail)) {
+          return {ok: false, error: 'Enter a valid email address.'};
+        }
+        const res = await createStripeConnectedAccount({
+          name: name.trim() || 'NeuralPay Business',
+          email: cleanEmail,
+        });
+        if (!res.ok || !res.account) {
+          return {ok: false, error: res.error || 'Could not create Stripe connected account.'};
+        }
+        this.state.stripeAccountId = res.account.id;
+        this.state.stripeEmail = res.account.email;
+        saveState(this.state);
+        this.stripeAccountInfo = res.account;
+        this.refreshStripeUI();
+        this.setActionStatus(`Created Stripe v2 account ${res.account.id}.`, '#635bff');
+        return {ok: true};
+      },
+      onboardStripeAccount: async () => {
+        await this.handleStripeLinkAction('onboard');
+      },
+      publishStripeProduct: async (name, price, description) => {
+        const cleanName = name.trim();
+        if (cleanName.length < 2) return {ok: false, error: 'Product name must be at least 2 characters.'};
+        if (!Number.isFinite(price) || price < 2) return {ok: false, error: 'Price must be at least €2.'};
+        if (this.state.stripeAccountId && this.stripeBackendConfigured) {
+          const res = await createStripeProduct(this.state.stripeAccountId, {
+            name: cleanName,
+            price,
+            description: description?.trim() || undefined,
+          });
+          if (!res.ok || !res.product) {
+            return {ok: false, error: res.error || 'Could not publish Stripe product.'};
+          }
+          this.stripeProducts = [res.product, ...this.stripeProducts].slice(0, 12);
+          this.rebuildStripeProductsList();
+          this.setActionStatus(`Published Stripe product "${res.product.name}".`, '#635bff');
+          return {ok: true};
+        }
+        const staged: StripeProduct = {
+          id: `preview_prod_${Date.now()}`,
+          name: cleanName,
+          description: description?.trim() || 'Local sandbox preview (configure STRIPE_SECRET_KEY for live Checkout)',
+          unitAmount: Math.round(price * 100),
+          currency: 'eur',
+          isPreview: true,
+        };
+        this.stripeProducts = [staged, ...this.stripeProducts].slice(0, 12);
+        this.rebuildStripeProductsList();
+        this.setActionStatus(`Added preview product "${staged.name}".`, this.p.emerald);
+        return {ok: true};
+      },
+      connectBrowserWallet: async () => {
+        const res = await connectBrowserWallet();
+        if (res.ok && res.wallet) {
+          this.state.linkedWallets = [
+            res.wallet,
+            ...this.state.linkedWallets.filter(
+              (w) => w.address.toLowerCase() !== res.wallet!.address.toLowerCase(),
+            ),
+          ].slice(0, 12);
+          saveState(this.state);
+          soundFx.playSettlement();
+          this.setActionStatus(res.message, this.p.emerald);
+        } else {
+          this.setActionStatus(res.message, this.p.amber);
+        }
+        return {ok: res.ok, message: res.message};
+      },
+      linkManualWallet: (address, label, networkId) => {
+        const built = buildWalletLinkRecord(address, label, networkId);
+        if (!built.ok || !built.wallet) {
+          return {ok: false, error: built.error || 'Invalid wallet address.'};
+        }
+        this.state.linkedWallets = [
+          built.wallet,
+          ...this.state.linkedWallets.filter(
+            (w) => w.address.toLowerCase() !== built.wallet!.address.toLowerCase(),
+          ),
+        ].slice(0, 12);
+        saveState(this.state);
+        soundFx.playTick(760);
+        this.setActionStatus(`Linked wallet "${built.wallet.label}".`, this.p.emerald);
+        return {ok: true};
+      },
+      removeLinkedWallet: (id) => {
+        this.state.linkedWallets = this.state.linkedWallets.filter((w) => w.id !== id);
+        saveState(this.state);
+        soundFx.playTick(480);
+        this.setActionStatus('Removed linked wallet.', this.p.textMuted);
+      },
+      recordCryptoDeposit: async (asset, networkId, amountEur) => {
+        if (!Number.isFinite(amountEur) || amountEur < 10) {
+          return {ok: false, error: 'Deposit amount must be at least €10.'};
+        }
+        const rate = this.rates[asset];
+        const cryptoAmt = Number((amountEur / Math.max(1e-6, rate)).toFixed(asset === 'BTC' ? 6 : 4));
+        const res = await recordCryptoDepositApi({
+          asset,
+          networkId,
+          amountEur,
+          cryptoAmount: cryptoAmt,
+        });
+        if (!res.ok) {
+          return {ok: false, error: res.error || 'Deposit failed.'};
+        }
+        const depInfo = getVaultDepositAddress(asset, networkId);
+        this.state.balances[asset] = Number((this.state.balances[asset] + cryptoAmt).toFixed(6));
+        const rec: TransferRecord = {
+          id: `tx-dep-${Date.now()}`,
+          timestamp: Date.now(),
+          railId: 'crypto_wallet',
+          railLabel: `${depInfo.networkLabel} DEPOSIT`,
+          recipient: 'NeuralPay Treasury Vault',
+          destinationMasked: maskDestination(depInfo.address, 'wallet'),
+          amountEur: Number(amountEur.toFixed(2)),
+          sourceAmount: cryptoAmt,
+          sourceAsset: asset,
+          targetAsset: asset,
+          targetAmount: cryptoAmt,
+          feeEur: 0,
+          netEur: Number(amountEur.toFixed(2)),
+          liveMode: this.state.liveMode,
+          status: 'Settled',
+          refCode: makeRefCode(),
+          networkLabel: depInfo.networkLabel,
+          remittanceRef: res.txHash ? res.txHash.slice(0, 22) : undefined,
+        };
+        this.state.history = [rec, ...this.state.history].slice(0, 60);
+        saveState(this.state);
+        this.refreshBalances();
+        this.rebuildLedger();
+        this.vault.triggerSettlementBurst(getCryptoNetwork(networkId).accentColor);
+        soundFx.playSettlement();
+        this.setActionStatus(
+          `Deposited ${cryptoAmt} ${asset} (${formatEur(amountEur)}) on ${depInfo.networkLabel}.`,
+          this.p.emerald,
+        );
+        return {ok: true, txHash: res.txHash};
+      },
+      submitDirectCryptoPayout: async (asset, networkId, toAddress, amountEur, integrityHash) => {
+        if (!this.ensureUnlocked()) {
+          return {ok: false, error: 'Vault is locked. Unlock with your 4-digit PIN first.'};
+        }
+        if (!Number.isFinite(amountEur) || amountEur < 10) {
+          return {ok: false, error: 'Payout amount must be at least €10.'};
+        }
+        const net = getCryptoNetwork(networkId);
+        if (!ASSET_NETWORK_COMPAT[asset]?.includes(networkId)) {
+          return {ok: false, error: `${asset} is not supported on ${net.shortName}.`};
+        }
+        const spentToday = computeDailyOutgoingEur(this.state.history);
+        const cap = Math.max(1000, this.state.dailyCapEur);
+        if (spentToday + amountEur > cap) {
+          return {
+            ok: false,
+            error: `Daily outgoing cap exceeded (${formatEur(spentToday)} / ${formatEur(cap)} used today).`,
+          };
+        }
+        const rate = this.rates[asset];
+        const cryptoAmt = Number((amountEur / Math.max(1e-6, rate)).toFixed(asset === 'BTC' ? 6 : 4));
+        const feeEur = net.estimatedFeeEur;
+        const totalSourceNeeded = Number(((amountEur + feeEur) / Math.max(1e-6, rate)).toFixed(6));
+        if (totalSourceNeeded > this.state.balances[asset]) {
+          return {
+            ok: false,
+            error: `Insufficient ${asset} balance (${this.state.balances[asset].toFixed(asset === 'BTC' ? 5 : 3)} ${asset} available).`,
+          };
+        }
+        const res = await submitCryptoPayoutApi({
+          asset,
+          networkId,
+          toAddress,
+          amountEur,
+          cryptoAmount: cryptoAmt,
+          integrityHash,
+        });
+        if (!res.ok) {
+          return {ok: false, error: res.error || 'Crypto payout failed.'};
+        }
+        this.state.balances[asset] = Number(Math.max(0, this.state.balances[asset] - totalSourceNeeded).toFixed(6));
+        const verifiedHash = res.integrityHash || integrityHash;
+        const rec: TransferRecord = {
+          id: `tx-cpay-${Date.now()}`,
+          timestamp: Date.now(),
+          railId: 'crypto_wallet',
+          railLabel: `${net.shortName} PAYOUT`,
+          recipient: `Wallet ${maskDestination(toAddress.trim(), 'wallet')}`,
+          destinationMasked: maskDestination(toAddress.trim(), 'wallet'),
+          amountEur: Number(amountEur.toFixed(2)),
+          sourceAmount: cryptoAmt,
+          sourceAsset: asset,
+          targetAsset: asset,
+          targetAmount: cryptoAmt,
+          feeEur,
+          netEur: Number(amountEur.toFixed(2)),
+          liveMode: this.state.liveMode,
+          status: 'Settled',
+          refCode: makeRefCode(),
+          networkLabel: net.shortName,
+          remittanceRef: res.txHash ? res.txHash.slice(0, 22) : undefined,
+          integrityHash: verifiedHash,
+        };
+        this.state.history = [rec, ...this.state.history].slice(0, 60);
+        saveState(this.state);
+        this.refreshBalances();
+        this.rebuildLedger();
+        this.vault.triggerSettlementBurst(net.accentColor);
+        soundFx.playSettlement();
+        this.setActionStatus(
+          `Sent ${cryptoAmt} ${asset} via ${net.shortName} (fee ${formatEur(feeEur)}).`,
+          this.p.emerald,
+        );
+        return {ok: true, txHash: res.txHash, feeEur, integrityHash: verifiedHash};
+      },
+      receiveIbanFiat: async (senderName, senderIban, amount, currency, reference) => {
+        const cleanName = senderName.trim();
+        const check = validateIban(senderIban);
+        if (cleanName.length < 2) return {ok: false, error: 'Enter sender name (min 2 chars).'};
+        if (!check.valid) return {ok: false, error: check.message};
+        if (!Number.isFinite(amount) || amount < 1) return {ok: false, error: 'Enter a valid incoming amount.'};
+        const apiRes = await receiveIbanFiatApi({
+          senderName: cleanName,
+          senderIban: check.normalized,
+          amount,
+          currency,
+          reference,
+        });
+        if (!apiRes.ok) {
+          return {ok: false, error: apiRes.error || 'Incoming IBAN rejected.'};
+        }
+        const fxDiv = currency === 'USD' ? this.rates.eurToUsd : currency === 'GBP' ? this.rates.eurToGbp : 1;
+        const amountEur = Number((amount / Math.max(0.1, fxDiv)).toFixed(2));
+        const feeEur =
+          typeof apiRes.feeEur === 'number'
+            ? apiRes.feeEur
+            : currency === 'EUR' && check.countryCode !== 'GB'
+              ? 0
+              : Number(Math.min(6.5, Math.max(0.5, amountEur * 0.0025)).toFixed(2));
+        const netEur = Number(Math.max(0, amountEur - feeEur).toFixed(2));
+        const refCode = apiRes.refCode || sanitizeReferenceText(reference || makeRefCode(), 35);
+
+        if (currency === 'USD') {
+          const netUsd = Number(Math.max(0, amount - feeEur * this.rates.eurToUsd).toFixed(2));
+          this.state.treasuryBalances.USD = Number((this.state.treasuryBalances.USD + netUsd).toFixed(2));
+        } else if (currency === 'GBP') {
+          const netGbp = Number(Math.max(0, amount - feeEur * this.rates.eurToGbp).toFixed(2));
+          this.state.treasuryBalances.GBP = Number((this.state.treasuryBalances.GBP + netGbp).toFixed(2));
+        } else {
+          this.state.balances.EUR = Number((this.state.balances.EUR + netEur).toFixed(2));
+        }
+
+        const rec: TransferRecord = {
+          id: `tx-in-${Date.now()}`,
+          timestamp: Date.now(),
+          railId: currency === 'EUR' ? 'sepa_instant' : 'swift_lowfee',
+          railLabel: currency === 'EUR' ? 'IBAN IN (SEPA)' : `IBAN IN (${currency})`,
+          recipient: `From ${cleanName}`,
+          destinationMasked: maskDestination(check.normalized, 'iban'),
+          amountEur,
+          sourceAmount: amount,
+          sourceAsset: 'EUR',
+          feeEur,
+          netEur,
+          liveMode: this.state.liveMode,
+          status: 'Settled',
+          targetCurrency: currency,
+          refCode,
+          bankName: apiRes.bankName || lookupBankByIban(check.normalized).bankName,
+          remittanceRef: refCode,
+          integrityHash: apiRes.integrityHash,
+        };
+        this.state.history = [rec, ...this.state.history].slice(0, 60);
+        saveState(this.state);
+        this.refreshBalances();
+        this.rebuildLedger();
+        this.vault.triggerSettlementBurst(this.p.emerald);
+        soundFx.playSettlement();
+        this.setActionStatus(
+          `Received ${formatFiat(amount, currency)} from ${cleanName} (fee ${formatEur(feeEur)}).`,
+          this.p.emerald,
+        );
+        return {ok: true, feeEur, netEur, refCode};
+      },
+    };
+    this.mobileView = new MobileViewController(sharedActions);
+    this.bankingView = new BankingViewController(sharedActions, {
+      onSwitchToMobile: () => {
+        this.mobileView?.setActive(true);
+      },
+    });
   }
 
   private setupLightingAndEnvironment() {
@@ -423,33 +1414,93 @@ class NeuralPayScene extends xb.Script {
   }
 
   private syncLightingForTheme() {
-    const isLight = this.state.theme === 'champagne';
-    this.hemiLight.color.setHex(isLight ? 0xfff8eb : 0xdbeafe);
-    this.hemiLight.groundColor.setHex(isLight ? 0xb59c76 : 0x1e293b);
-    this.hemiLight.intensity = isLight ? 1.85 : 1.35;
-    this.keyLight.color.setHex(isLight ? 0xfff7e6 : 0xfff1d6);
-    this.keyLight.intensity = isLight ? 2.4 : 2.2;
+    const mode = this.state.theme;
+    if (mode === 'daylight') {
+      this.hemiLight.color.setHex(0xffffff);
+      this.hemiLight.groundColor.setHex(0xcbd5e1);
+      this.hemiLight.intensity = 2.05;
+      this.keyLight.color.setHex(0xf8fafc);
+      this.keyLight.intensity = 2.25;
+    } else {
+      const isLight = mode === 'champagne';
+      this.hemiLight.color.setHex(isLight ? 0xfff8eb : 0xdbeafe);
+      this.hemiLight.groundColor.setHex(isLight ? 0xb59c76 : 0x1e293b);
+      this.hemiLight.intensity = isLight ? 1.85 : 1.35;
+      this.keyLight.color.setHex(isLight ? 0xfff7e6 : 0xfff1d6);
+      this.keyLight.intensity = isLight ? 2.4 : 2.2;
+    }
+
+    this.spatialStage?.setTheme(mode);
+    this.spatialPanels?.setTheme(mode);
+    try {
+      const scene = xb.core.scene;
+      if (scene) {
+        const fogHex = mode === 'daylight' ? 0xe8eff6 : mode === 'champagne' ? 0xeee5d5 : 0x060b16;
+        if (scene.fog instanceof THREE.FogExp2) {
+          scene.fog.color.setHex(fogHex);
+          scene.fog.density = mode === 'obsidian' ? 0.08 : 0.055;
+        } else {
+          scene.fog = new THREE.FogExp2(fogHex, mode === 'obsidian' ? 0.08 : 0.055);
+        }
+      }
+    } catch {
+      // Safe fallback when scene is not ready.
+    }
   }
 
   private setupVaultChartAndReceipt() {
+    this.spatialStage = new SpatialEnvironment();
+    this.spatialStage.setTheme(this.state.theme);
+    this.spatialStage.group.position.set(0, this.layoutBaseY - 0.67, this.layoutBaseZ + 0.24);
+    this.add(this.spatialStage.group);
+
     this.vault = new NeuralVault();
     this.vault.setTheme(this.state.theme);
-    this.vault.group.position.set(0, this.layoutBaseY - 0.48, this.layoutBaseZ + 0.28);
+    this.vault.group.position.set(0, this.layoutBaseY - 0.54, this.layoutBaseZ + 0.28);
     this.add(this.vault.group);
+
+    this.spatialPanels = new SpatialPanels3D();
+    this.spatialPanels.setTheme(this.state.theme);
+    this.spatialPanels.setLayoutOffsets(
+      this.layoutBaseY,
+      this.layoutBaseZ,
+      this.state.layoutMode === 'compact',
+    );
+    this.add(this.spatialPanels.group);
 
     this.ribbonChart = new RibbonChart3D();
     this.ribbonChart.setTheme(this.state.theme);
-    this.ribbonChart.group.position.set(0, this.layoutBaseY + 0.56, this.layoutBaseZ - 0.02);
-    this.ribbonChart.group.rotation.x = 0.14;
+    this.ribbonChart.group.position.set(0, this.layoutBaseY + 0.62, this.layoutBaseZ - 0.04);
+    this.ribbonChart.group.rotation.x = 0.12;
     this.add(this.ribbonChart.group);
 
     this.receiptCard = new ReceiptCard3D();
     this.receiptCard.setTheme(this.state.theme);
-    this.receiptCard.group.position.set(0.32, this.layoutBaseY - 0.24, this.layoutBaseZ + 0.34);
+    this.receiptCard.group.position.set(0.42, this.layoutBaseY - 0.24, this.layoutBaseZ + 0.4);
     this.add(this.receiptCard.group);
 
     const rail = getRail(this.activeRailId);
     this.vault.setRailVisual(rail.beaconIndex, rail.accentColor, this.state.liveMode);
+    this.spatialStage.setAccent(rail.accentColor);
+    this.syncSpatialPanelsTelemetry();
+  }
+
+  private syncSpatialPanelsTelemetry() {
+    if (!this.spatialPanels) return;
+    this.spatialPanels.updateTelemetry({
+      balances: this.state.balances,
+      treasuryBalances: this.state.treasuryBalances,
+      rates: this.rates,
+      activeRailId: this.activeRailId,
+      liveMode: this.state.liveMode,
+      gatewayMode: this.gatewayMode,
+      stripeConnected: Boolean(this.state.stripeAccountId || this.stripeBackendConfigured),
+      btcChangePct: this.signals.BTC.changePct,
+      ethChangePct: this.signals.ETH.changePct,
+      usdcChangePct: this.signals.USDC.changePct,
+    });
+    this.mobileView?.sync();
+    this.bankingView?.sync();
   }
 
   private setupSpatialCards() {
@@ -526,6 +1577,10 @@ class NeuralPayScene extends xb.Script {
     this.rebuildBatchPreview();
     this.rebuildWalletsList();
     this.rebuildSavedIbans();
+    this.refreshStripeUI();
+    this.rebuildStripeProductsList();
+    this.refreshCloudUI();
+    this.refreshStatementPackUI();
     this.rebuildLedger();
     this.applyLayoutMode();
     this.setActionStatus(this.statusBanner, this.statusBannerColor || this.p.textMuted);
@@ -541,30 +1596,30 @@ class NeuralPayScene extends xb.Script {
     this.compactNavCard.visible = isCompact;
 
     if (isCompact) {
-      this.ribbonChart.setBaseScale(0.78);
-      this.ribbonChart.group.position.set(0, this.layoutBaseY + 0.56, this.layoutBaseZ + 0.04);
-      this.ribbonChart.group.rotation.set(0.12, 0, 0);
+      this.ribbonChart.setBaseScale(0.84);
+      this.ribbonChart.group.position.set(0, this.layoutBaseY + 0.61, this.layoutBaseZ + 0.02);
+      this.ribbonChart.group.rotation.set(0.11, 0, 0);
 
-      this.chartHeaderCard.scale.setScalar(0.78);
-      this.chartHeaderCard.position.set(0, this.layoutBaseY + 0.675, this.layoutBaseZ + 0.06);
-      this.chartHeaderCard.rotation.set(0.12, 0, 0);
+      this.chartHeaderCard.scale.setScalar(0.84);
+      this.chartHeaderCard.position.set(0, this.layoutBaseY + 0.74, this.layoutBaseZ + 0.04);
+      this.chartHeaderCard.rotation.set(0.11, 0, 0);
 
-      this.compactNavCard.position.set(0, this.layoutBaseY + 0.43, this.layoutBaseZ + 0.08);
-      this.compactNavCard.rotation.set(0.06, 0, 0);
+      this.compactNavCard.position.set(0, this.layoutBaseY + 0.46, this.layoutBaseZ + 0.08);
+      this.compactNavCard.rotation.set(0.05, 0, 0);
 
       this.leftCard.visible = this.compactTab === 'vault';
       this.centerCard.visible = this.compactTab === 'payout';
       this.rightCard.visible = this.compactTab === 'ledger';
 
-      this.leftCard.position.set(0, this.layoutBaseY + 0.04, this.layoutBaseZ + 0.06);
+      this.leftCard.position.set(0, this.layoutBaseY + 0.06, this.layoutBaseZ + 0.06);
       this.leftCard.rotation.set(0, 0, 0);
-      this.centerCard.position.set(0, this.layoutBaseY + 0.04, this.layoutBaseZ + 0.06);
+      this.centerCard.position.set(0, this.layoutBaseY + 0.06, this.layoutBaseZ + 0.06);
       this.centerCard.rotation.set(0, 0, 0);
-      this.rightCard.position.set(0, this.layoutBaseY + 0.04, this.layoutBaseZ + 0.06);
+      this.rightCard.position.set(0, this.layoutBaseY + 0.06, this.layoutBaseZ + 0.06);
       this.rightCard.rotation.set(0, 0, 0);
 
-      this.receiptCard.group.position.set(0.29, this.layoutBaseY - 0.14, this.layoutBaseZ + 0.36);
-      this.receiptActionsCard.position.set(0.29, this.layoutBaseY - 0.36, this.layoutBaseZ + 0.38);
+      this.receiptCard.group.position.set(0.38, this.layoutBaseY - 0.18, this.layoutBaseZ + 0.4);
+      this.receiptActionsCard.position.set(0.38, this.layoutBaseY - 0.39, this.layoutBaseZ + 0.42);
       this.receiptActionsCard.rotation.set(-0.08, -0.18, 0);
 
       const p = this.p;
@@ -576,30 +1631,31 @@ class NeuralPayScene extends xb.Script {
       });
     } else {
       this.ribbonChart.setBaseScale(1);
-      this.ribbonChart.group.position.set(0, this.layoutBaseY + 0.56, this.layoutBaseZ - 0.02);
-      this.ribbonChart.group.rotation.set(0.14, 0, 0);
+      this.ribbonChart.group.position.set(0, this.layoutBaseY + 0.62, this.layoutBaseZ - 0.04);
+      this.ribbonChart.group.rotation.set(0.12, 0, 0);
 
       this.chartHeaderCard.scale.setScalar(1);
-      this.chartHeaderCard.position.set(0, this.layoutBaseY + 0.71, this.layoutBaseZ + 0.01);
-      this.chartHeaderCard.rotation.set(0.14, 0, 0);
+      this.chartHeaderCard.position.set(0, this.layoutBaseY + 0.77, this.layoutBaseZ - 0.01);
+      this.chartHeaderCard.rotation.set(0.12, 0, 0);
 
       this.leftCard.visible = true;
       this.centerCard.visible = true;
       this.rightCard.visible = true;
 
-      this.leftCard.position.set(-0.61, this.layoutBaseY + 0.06, this.layoutBaseZ + 0.11);
-      this.leftCard.rotation.set(0, 0.27, 0);
+      this.leftCard.position.set(-0.66, this.layoutBaseY + 0.08, this.layoutBaseZ + 0.11);
+      this.leftCard.rotation.set(0, 0.22, 0);
 
-      this.centerCard.position.set(0, this.layoutBaseY + 0.12, this.layoutBaseZ);
+      this.centerCard.position.set(0, this.layoutBaseY + 0.08, this.layoutBaseZ - 0.02);
       this.centerCard.rotation.set(0, 0, 0);
 
-      this.rightCard.position.set(0.61, this.layoutBaseY + 0.06, this.layoutBaseZ + 0.11);
-      this.rightCard.rotation.set(0, -0.27, 0);
+      this.rightCard.position.set(0.66, this.layoutBaseY + 0.08, this.layoutBaseZ + 0.11);
+      this.rightCard.rotation.set(0, -0.22, 0);
 
-      this.receiptCard.group.position.set(0.32, this.layoutBaseY - 0.22, this.layoutBaseZ + 0.36);
-      this.receiptActionsCard.position.set(0.32, this.layoutBaseY - 0.44, this.layoutBaseZ + 0.38);
+      this.receiptCard.group.position.set(0.42, this.layoutBaseY - 0.24, this.layoutBaseZ + 0.4);
+      this.receiptActionsCard.position.set(0.42, this.layoutBaseY - 0.43, this.layoutBaseZ + 0.42);
       this.receiptActionsCard.rotation.set(-0.08, -0.18, 0);
     }
+    this.spatialPanels?.setLayoutOffsets(this.layoutBaseY, this.layoutBaseZ, isCompact);
   }
 
   private toggleLayoutMode() {
@@ -625,11 +1681,11 @@ class NeuralPayScene extends xb.Script {
         label,
         style: {
           flexGrow: 1,
-          fontSize: 11,
+          fontSize: 12,
           fontWeight: 'bold',
-          paddingTop: 5,
-          paddingBottom: 5,
-          borderRadius: 8,
+          paddingTop: 7,
+          paddingBottom: 7,
+          borderRadius: 9,
           backgroundColor: p.panelInset,
           color: p.textSecondary,
         },
@@ -644,12 +1700,12 @@ class NeuralPayScene extends xb.Script {
     };
 
     return new xb.UICard({
-      size: {width: 0.52, height: 'auto'},
+      size: {width: 0.58, height: 'auto'},
       style: {
         flexDirection: 'row',
-        gap: 6,
-        padding: 6,
-        borderRadius: 14,
+        gap: 7,
+        padding: 8,
+        borderRadius: 15,
         backgroundColor: p.cardBg,
         borderWidth: 1,
         borderColor: p.cyan,
@@ -662,13 +1718,13 @@ class NeuralPayScene extends xb.Script {
           label: 'Deck View',
           icon: 'view_column',
           style: {
-            fontSize: 10,
+            fontSize: 11,
             fontWeight: 'bold',
-            paddingLeft: 9,
-            paddingRight: 9,
-            paddingTop: 5,
-            paddingBottom: 5,
-            borderRadius: 8,
+            paddingLeft: 11,
+            paddingRight: 11,
+            paddingTop: 7,
+            paddingBottom: 7,
+            borderRadius: 9,
             backgroundColor: p.goldSoft,
             color: p.gold,
           },
@@ -679,7 +1735,8 @@ class NeuralPayScene extends xb.Script {
   }
 
   private toggleTheme() {
-    const nextTheme = this.state.theme === 'obsidian' ? 'champagne' : 'obsidian';
+    const order: ThemeMode[] = ['obsidian', 'daylight', 'champagne'];
+    const nextTheme = order[(order.indexOf(this.state.theme) + 1) % order.length];
     this.state.theme = nextTheme;
     saveState(this.state);
     applyXbTheme(nextTheme);
@@ -687,9 +1744,11 @@ class NeuralPayScene extends xb.Script {
     this.vault.setTheme(nextTheme);
     this.ribbonChart.setTheme(nextTheme);
     this.receiptCard.setTheme(nextTheme);
+    this.spatialStage?.setTheme(nextTheme);
+    this.spatialPanels?.setTheme(nextTheme);
     this.statusBannerColor = this.p.gold;
     this.statusBanner = `Switched theme → ${this.p.label}.`;
-    soundFx.playModeSwitch(nextTheme === 'champagne');
+    soundFx.playModeSwitch(nextTheme !== 'obsidian');
     this.rebuildSpatialCardsPreservingState();
   }
 
@@ -771,16 +1830,16 @@ class NeuralPayScene extends xb.Script {
       style: {fontSize: 11, color: p.textSecondary},
     });
     return new xb.UICard({
-      size: {width: 0.8, height: 'auto'},
+      size: {width: 0.92, height: 'auto'},
       style: {
         flexDirection: 'row',
         justifyContent: 'space-between',
         alignItems: 'center',
-        paddingLeft: 14,
-        paddingRight: 14,
-        paddingTop: 6,
-        paddingBottom: 6,
-        borderRadius: 99,
+        paddingLeft: 18,
+        paddingRight: 18,
+        paddingTop: 8,
+        paddingBottom: 8,
+        borderRadius: 14,
         backgroundColor: p.captionBg,
         borderWidth: 1,
         borderColor: p.panelBorder,
@@ -795,11 +1854,11 @@ class NeuralPayScene extends xb.Script {
       label,
       style: {
         flexGrow: 1,
-        fontSize: 10,
+        fontSize: 11,
         fontWeight: 'bold',
-        paddingTop: 6,
-        paddingBottom: 6,
-        borderRadius: 8,
+        paddingTop: 8,
+        paddingBottom: 8,
+        borderRadius: 9,
         backgroundColor: p.panelBg,
         color: p.textSecondary,
         borderWidth: 1,
@@ -915,14 +1974,14 @@ class NeuralPayScene extends xb.Script {
 
     this.dailyCapText = new xb.UIText({
       text: 'Spent €0 / €15,000',
-      style: {fontSize: 10, fontWeight: 'bold', color: p.gold},
+      style: {fontSize: 11, fontWeight: 'bold', color: p.gold},
     });
     this.dailyCapProgress = new xb.UIProgress({
       ariaLabel: 'Daily outgoing transfer cap usage',
       min: 0,
       max: 1,
       value: 0,
-      style: {width: '100%', height: 5},
+      style: {width: '100%', height: 6},
     });
     this.dailyCapSlider = new xb.UISlider({
       ariaLabel: 'Daily EUR transfer cap',
@@ -930,7 +1989,7 @@ class NeuralPayScene extends xb.Script {
       max: 50000,
       step: 500,
       value: Math.min(50000, Math.max(1000, this.state.dailyCapEur)),
-      style: {width: '100%', height: 22},
+      style: {width: '100%', height: 24},
       onInput: (val) => {
         this.state.dailyCapEur = val;
         this.refreshSecurityUI();
@@ -945,18 +2004,18 @@ class NeuralPayScene extends xb.Script {
 
     this.pinStatusText = new xb.UIText({
       text: 'Vault PIN: OFF',
-      style: {fontSize: 10, fontWeight: 'bold', color: p.textSecondary},
+      style: {fontSize: 11, fontWeight: 'bold', color: p.textSecondary},
     });
     this.pinActionBtn = new xb.UIButton({
       label: 'Set PIN',
       style: {
-        fontSize: 10,
+        fontSize: 11,
         fontWeight: 'bold',
-        paddingLeft: 8,
-        paddingRight: 8,
-        paddingTop: 4,
-        paddingBottom: 4,
-        borderRadius: 7,
+        paddingLeft: 10,
+        paddingRight: 10,
+        paddingTop: 6,
+        paddingBottom: 6,
+        borderRadius: 8,
         backgroundColor: p.goldSoft,
         color: p.gold,
       },
@@ -1082,7 +2141,7 @@ class NeuralPayScene extends xb.Script {
     });
     this.treasuryFxText = new xb.UIText({
       text: `1€ = $${this.rates.eurToUsd.toFixed(2)} · £${this.rates.eurToGbp.toFixed(2)}`,
-      style: {fontSize: 9, color: p.textMuted},
+      style: {fontSize: 10, color: p.textMuted},
     });
 
     const treasuryBox = new xb.UIPanel({
@@ -1102,51 +2161,56 @@ class NeuralPayScene extends xb.Script {
           children: [
             new xb.UIText({
               text: this.t.multiCurrencyTreasury,
-              style: {fontSize: 9, fontWeight: 'bold', color: p.cyan},
+              style: {fontSize: 11, fontWeight: 'bold', color: p.cyan},
             }),
             this.treasuryFxText,
           ],
         }),
         new xb.UIPanel({
-          style: {width: '100%', flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', gap: 6},
+          style: {width: '100%', flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', gap: 8},
           children: [
             new xb.UIPanel({
-              style: {flexGrow: 1, flexDirection: 'row', justifyContent: 'space-between', paddingLeft: 7, paddingRight: 7, paddingTop: 4, paddingBottom: 4, borderRadius: 7, backgroundColor: p.panelInset},
+              style: {flexGrow: 1, flexDirection: 'row', justifyContent: 'space-between', paddingLeft: 9, paddingRight: 9, paddingTop: 6, paddingBottom: 6, borderRadius: 8, backgroundColor: p.panelInset},
               children: [
-                new xb.UIText({text: 'USD', style: {fontSize: 10, color: p.textSecondary}}),
+                new xb.UIText({text: 'USD', style: {fontSize: 11, fontWeight: 'bold', color: p.textSecondary}}),
                 this.treasuryUsdText,
               ],
             }),
             new xb.UIPanel({
-              style: {flexGrow: 1, flexDirection: 'row', justifyContent: 'space-between', paddingLeft: 7, paddingRight: 7, paddingTop: 4, paddingBottom: 4, borderRadius: 7, backgroundColor: p.panelInset},
+              style: {flexGrow: 1, flexDirection: 'row', justifyContent: 'space-between', paddingLeft: 9, paddingRight: 9, paddingTop: 6, paddingBottom: 6, borderRadius: 8, backgroundColor: p.panelInset},
               children: [
-                new xb.UIText({text: 'GBP', style: {fontSize: 10, color: p.textSecondary}}),
+                new xb.UIText({text: 'GBP', style: {fontSize: 11, fontWeight: 'bold', color: p.textSecondary}}),
                 this.treasuryGbpText,
               ],
             }),
           ],
         }),
         new xb.UIPanel({
-          style: {width: '100%', flexDirection: 'row', gap: 4},
+          style: {width: '100%', flexDirection: 'row', gap: 6},
           children: [
             new xb.UIButton({
               label: '+€500→USD',
-              style: {flexGrow: 1, fontSize: 9, fontWeight: 'bold', paddingTop: 4, paddingBottom: 4, borderRadius: 7, backgroundColor: p.cyanSoft, color: p.cyan},
+              style: {flexGrow: 1, fontSize: 10, fontWeight: 'bold', paddingTop: 6, paddingBottom: 6, borderRadius: 8, backgroundColor: p.cyanSoft, color: p.cyan},
               onClick: () => this.convertTreasury('eur_to_usd'),
             }),
             new xb.UIButton({
               label: '+€500→GBP',
-              style: {flexGrow: 1, fontSize: 9, fontWeight: 'bold', paddingTop: 4, paddingBottom: 4, borderRadius: 7, backgroundColor: p.indigoSoft, color: p.indigo},
+              style: {flexGrow: 1, fontSize: 10, fontWeight: 'bold', paddingTop: 6, paddingBottom: 6, borderRadius: 8, backgroundColor: p.indigoSoft, color: p.indigo},
               onClick: () => this.convertTreasury('eur_to_gbp'),
             }),
+          ],
+        }),
+        new xb.UIPanel({
+          style: {width: '100%', flexDirection: 'row', gap: 6},
+          children: [
             new xb.UIButton({
-              label: 'USD→€',
-              style: {fontSize: 9, paddingLeft: 6, paddingRight: 6, paddingTop: 4, paddingBottom: 4, borderRadius: 7, backgroundColor: p.panelInset, color: p.textSecondary},
+              label: 'USD → EUR',
+              style: {flexGrow: 1, fontSize: 10, fontWeight: 'bold', paddingTop: 6, paddingBottom: 6, borderRadius: 8, backgroundColor: p.panelInset, color: p.textSecondary},
               onClick: () => this.convertTreasury('usd_to_eur'),
             }),
             new xb.UIButton({
-              label: 'GBP→€',
-              style: {fontSize: 9, paddingLeft: 6, paddingRight: 6, paddingTop: 4, paddingBottom: 4, borderRadius: 7, backgroundColor: p.panelInset, color: p.textSecondary},
+              label: 'GBP → EUR',
+              style: {flexGrow: 1, fontSize: 10, fontWeight: 'bold', paddingTop: 6, paddingBottom: 6, borderRadius: 8, backgroundColor: p.panelInset, color: p.textSecondary},
               onClick: () => this.convertTreasury('gbp_to_eur'),
             }),
           ],
@@ -1195,7 +2259,7 @@ class NeuralPayScene extends xb.Script {
               children: [
                 new xb.UIText({
                   text: this.t.dailyCap,
-                  style: {fontSize: 9, fontWeight: 'bold', color: p.textMuted},
+                  style: {fontSize: 11, fontWeight: 'bold', color: p.textMuted},
                 }),
                 this.dailyCapText,
               ],
@@ -1216,6 +2280,7 @@ class NeuralPayScene extends xb.Script {
             this.pinSetupPanel,
           ],
         }),
+        this.buildCloudSyncBox(p),
         new xb.UIPanel({
           style: {width: '100%', flexDirection: 'row', gap: 6, marginTop: 1},
           children: [
@@ -1628,6 +2693,85 @@ class NeuralPayScene extends xb.Script {
       text: 'Backtest: --% · Max DD --%',
       style: {fontSize: 9, fontWeight: 'bold', color: p.cyan},
     });
+    this.mcCompareToggle = new xb.UIToggle({
+      ariaLabel: 'Compare portfolio scenario B',
+      checked: this.mcCompareEnabled,
+      style: {':checked': {backgroundColor: p.indigo, color: '#ffffff'}},
+      onChange: (checked) => {
+        this.mcCompareEnabled = checked;
+        soundFx.playTick(checked ? 760 : 540);
+        if (checked) {
+          this.runMonteCarlo(false);
+        } else {
+          this.mcCompareResult = null;
+          this.refreshMonteCarloUI();
+          this.applyMonteCarloToChart();
+        }
+      },
+    });
+    const initCmpPreset =
+      REBALANCE_PRESETS.find((r) => r.id === this.mcComparePresetId) ?? REBALANCE_PRESETS[0];
+    this.mcComparePresetBtn = new xb.UIButton({
+      label: initCmpPreset.label.split(' (')[0],
+      style: {
+        fontSize: 9,
+        fontWeight: 'bold',
+        paddingLeft: 7,
+        paddingRight: 7,
+        paddingTop: 3,
+        paddingBottom: 3,
+        borderRadius: 6,
+        backgroundColor: p.indigoSoft,
+        color: p.indigo,
+      },
+      onClick: () => {
+        const idx = REBALANCE_PRESETS.findIndex((r) => r.id === this.mcComparePresetId);
+        const next = REBALANCE_PRESETS[(idx + 1) % REBALANCE_PRESETS.length];
+        this.mcComparePresetId = next.id;
+        this.mcComparePresetBtn.label = next.label.split(' (')[0];
+        soundFx.playTick(680);
+        if (this.mcCompareEnabled) {
+          this.runMonteCarlo(false);
+        } else {
+          this.refreshMonteCarloUI();
+        }
+      },
+    });
+    this.mcCompareHeaderText = new xb.UIText({
+      text: 'A: Current Vault  vs  B: Balanced',
+      style: {fontSize: 9, fontWeight: 'bold', color: p.indigo},
+    });
+    this.mcCompareRowAText = new xb.UIText({
+      text: 'A: P50 €-- · Odds --% · VaR €--',
+      style: {fontSize: 9, color: p.gold},
+    });
+    this.mcCompareRowBText = new xb.UIText({
+      text: 'B: P50 €-- · Odds --% · VaR €--',
+      style: {fontSize: 9, color: p.indigo},
+    });
+    this.mcCompareDeltaText = new xb.UIText({
+      text: 'Δ P50: -- · Vol Δ: --',
+      style: {fontSize: 9, fontWeight: 'bold', color: p.emerald},
+    });
+    this.mcComparePanel = new xb.UIPanel({
+      style: {
+        width: '100%',
+        flexDirection: 'column',
+        gap: 2,
+        padding: 7,
+        borderRadius: 9,
+        backgroundColor: p.panelBg,
+        borderWidth: 1,
+        borderColor: p.indigo,
+      },
+      children: [
+        this.mcCompareHeaderText,
+        this.mcCompareRowAText,
+        this.mcCompareRowBText,
+        this.mcCompareDeltaText,
+      ],
+    });
+    this.mcComparePanel.visible = this.mcCompareEnabled;
     this.mcMetaText = new xb.UIText({
       text: 'Correlated GBM model (EUR · USDC · BTC · ETH)',
       style: {fontSize: 9, color: p.textMuted},
@@ -1663,6 +2807,18 @@ class NeuralPayScene extends xb.Script {
                 this.mcBacktestToggle,
               ],
             }),
+            new xb.UIPanel({style: {width: '100%', height: 1, backgroundColor: p.divider}}),
+            new xb.UIPanel({
+              style: {width: '100%', flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', gap: 4},
+              children: [
+                new xb.UIText({
+                  text: 'Compare B',
+                  style: {fontSize: 10, fontWeight: 'bold', color: p.indigo},
+                }),
+                this.mcComparePresetBtn,
+                this.mcCompareToggle,
+              ],
+            }),
           ],
         }),
         new xb.UIPanel({
@@ -1694,6 +2850,7 @@ class NeuralPayScene extends xb.Script {
             this.mcMetaText,
           ],
         }),
+        this.mcComparePanel,
         new xb.UIButton({
           label: this.t.runMonteCarlo,
           icon: 'casino',
@@ -2111,8 +3268,14 @@ class NeuralPayScene extends xb.Script {
     this.payrollListPanel = new xb.UIPanel({
       style: {width: '100%', flexDirection: 'column', gap: 5},
     });
+    this.payrollRetryQueuePanel = new xb.UIPanel({
+      style: {width: '100%', flexDirection: 'column', gap: 4},
+    });
+    this.payrollExecHistoryPanel = new xb.UIPanel({
+      style: {width: '100%', flexDirection: 'column', gap: 4},
+    });
     this.payrollStatusText = new xb.UIText({
-      text: 'Recurring SEPA payroll & invoice payouts auto-checked every 30s.',
+      text: 'Monthly SEPA/SWIFT standing orders with auto recipient validation.',
       style: {fontSize: 10, color: p.textMuted},
     });
 
@@ -2222,7 +3385,7 @@ class NeuralPayScene extends xb.Script {
             this.autoRebalancePresetBtn,
             new xb.UIButton({
               label: this.t.runRebalanceNow,
-              style: {fontSize: 9, fontWeight: 'bold', paddingLeft: 7, paddingRight: 7, paddingTop: 4, paddingBottom: 4, borderRadius: 7, backgroundColor: p.goldSoft, color: p.gold},
+              style: {fontSize: 10, fontWeight: 'bold', paddingLeft: 10, paddingRight: 10, paddingTop: 6, paddingBottom: 6, borderRadius: 8, backgroundColor: p.goldSoft, color: p.gold},
               onClick: () => this.runScheduledAutoRebalance(true),
             }),
           ],
@@ -2232,7 +3395,7 @@ class NeuralPayScene extends xb.Script {
         new xb.UIPanel({
           style: {width: '100%', flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center'},
           children: [
-            new xb.UIText({text: this.t.taxReserve, style: {fontSize: 9, fontWeight: 'bold', color: p.emerald}}),
+            new xb.UIText({text: this.t.taxReserve, style: {fontSize: 11, fontWeight: 'bold', color: p.emerald}}),
             this.taxReserveToggle,
           ],
         }),
@@ -2242,16 +3405,16 @@ class NeuralPayScene extends xb.Script {
         }),
         taxPctSlider,
         new xb.UIPanel({
-          style: {width: '100%', flexDirection: 'row', gap: 4},
+          style: {width: '100%', flexDirection: 'row', gap: 6},
           children: [
             new xb.UIButton({
               label: this.t.splitFromEur,
-              style: {flexGrow: 1, fontSize: 9, fontWeight: 'bold', paddingTop: 4, paddingBottom: 4, borderRadius: 7, backgroundColor: p.emeraldSoft, color: p.emerald},
+              style: {flexGrow: 1, fontSize: 10, fontWeight: 'bold', paddingTop: 6, paddingBottom: 6, borderRadius: 8, backgroundColor: p.emeraldSoft, color: p.emerald},
               onClick: () => this.splitTaxReserve(1000),
             }),
             new xb.UIButton({
               label: this.t.release,
-              style: {fontSize: 9, paddingLeft: 8, paddingRight: 8, paddingTop: 4, paddingBottom: 4, borderRadius: 7, backgroundColor: p.panelInset, color: p.textSecondary},
+              style: {fontSize: 10, fontWeight: 'bold', paddingLeft: 10, paddingRight: 10, paddingTop: 6, paddingBottom: 6, borderRadius: 8, backgroundColor: p.panelInset, color: p.textSecondary},
               onClick: () => this.releaseTaxReserve(),
             }),
           ],
@@ -2303,6 +3466,41 @@ class NeuralPayScene extends xb.Script {
         }),
         this.payrollEditorPanel,
         this.payrollListPanel,
+        new xb.UIPanel({style: {width: '100%', height: 1, backgroundColor: p.divider}}),
+        new xb.UIPanel({
+          style: {width: '100%', flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center'},
+          children: [
+            new xb.UIText({
+              text: 'BLOCKED RETRY QUEUE',
+              style: {fontSize: 9, fontWeight: 'bold', color: p.amber},
+            }),
+            new xb.UIButton({
+              label: 'Retry All',
+              ariaLabel: 'Retry all queued blocked standing orders',
+              style: {
+                fontSize: 8,
+                fontWeight: 'bold',
+                paddingLeft: 6,
+                paddingRight: 6,
+                paddingTop: 2,
+                paddingBottom: 2,
+                borderRadius: 5,
+                backgroundColor: p.amberSoft,
+                color: p.amber,
+              },
+              onClick: () => {
+                void this.retryAllBlockedOrders();
+              },
+            }),
+          ],
+        }),
+        this.payrollRetryQueuePanel,
+        new xb.UIPanel({style: {width: '100%', height: 1, backgroundColor: p.divider}}),
+        new xb.UIText({
+          text: 'STANDING ORDER EXECUTION HISTORY',
+          style: {fontSize: 9, fontWeight: 'bold', color: p.textSecondary},
+        }),
+        this.payrollExecHistoryPanel,
         this.payrollStatusText,
         automationBox,
       ],
@@ -2352,9 +3550,269 @@ class NeuralPayScene extends xb.Script {
       style: {width: '100%', flexDirection: 'column', gap: 5},
     });
 
+    const stripeColor = '#635bff';
+    this.stripeAccountText = new xb.UIText({
+      text: this.state.stripeAccountId
+        ? `${this.state.stripeEmail || DEFAULT_STRIPE_EMAIL} · ${this.state.stripeAccountId}`
+        : this.state.stripeEmail || DEFAULT_STRIPE_EMAIL,
+      style: {fontSize: 10, fontWeight: 'bold', color: p.textPrimary},
+    });
+    this.stripeStatusText = new xb.UIText({
+      text: 'Stripe Connect v2 · Checking server status…',
+      style: {fontSize: 9, color: p.textSecondary},
+    });
+    this.stripeActionBtn = new xb.UIButton({
+      label: this.state.stripeAccountId ? 'Sync' : 'Create v2',
+      style: {
+        flexGrow: 1,
+        fontSize: 9,
+        fontWeight: 'bold',
+        paddingTop: 5,
+        paddingBottom: 5,
+        borderRadius: 7,
+        backgroundColor: stripeColor,
+        color: '#ffffff',
+      },
+      onClick: () => {
+        void this.handleCreateOrSyncStripeAccount();
+      },
+    });
+
+    this.stripeProdToggleBtn = new xb.UIButton({
+      label: this.stripeAddProductOpen ? 'Close' : '+ Product',
+      style: {
+        fontSize: 9,
+        fontWeight: 'bold',
+        paddingLeft: 7,
+        paddingRight: 7,
+        paddingTop: 3,
+        paddingBottom: 3,
+        borderRadius: 6,
+        backgroundColor: p.indigoSoft,
+        color: stripeColor,
+      },
+      onClick: () => {
+        this.stripeAddProductOpen = !this.stripeAddProductOpen;
+        this.stripeProdFormPanel.visible = this.stripeAddProductOpen;
+        this.stripeProdToggleBtn.label = this.stripeAddProductOpen ? 'Close' : '+ Product';
+        soundFx.playTick(680);
+      },
+    });
+    this.stripeProdNameInput = new xb.UITextInput({
+      ariaLabel: 'Stripe product name',
+      placeholder: 'Product name (e.g. XR Pass)',
+      value: this.stripeProdNameValue,
+      style: {
+        width: '100%',
+        fontSize: 10,
+        paddingTop: 4,
+        paddingBottom: 4,
+        paddingLeft: 7,
+        paddingRight: 7,
+        borderRadius: 7,
+        backgroundColor: p.panelBg,
+        color: p.textPrimary,
+      },
+      onChange: (val) => {
+        this.stripeProdNameValue = val;
+      },
+    });
+    this.stripeProdPriceInput = new xb.UITextInput({
+      ariaLabel: 'Stripe product price in USD',
+      placeholder: 'Price USD (min 2)',
+      value: this.stripeProdPriceValue,
+      style: {
+        flexGrow: 1,
+        fontSize: 10,
+        paddingTop: 4,
+        paddingBottom: 4,
+        paddingLeft: 7,
+        paddingRight: 7,
+        borderRadius: 7,
+        backgroundColor: p.panelBg,
+        color: p.textPrimary,
+      },
+      onChange: (val) => {
+        this.stripeProdPriceValue = val;
+      },
+    });
+    this.stripeProdFormPanel = new xb.UIPanel({
+      style: {
+        width: '100%',
+        flexDirection: 'column',
+        gap: 4,
+        padding: 6,
+        borderRadius: 8,
+        backgroundColor: p.panelInset,
+        borderWidth: 1,
+        borderColor: stripeColor,
+      },
+      children: [
+        this.stripeProdNameInput,
+        new xb.UIPanel({
+          style: {width: '100%', flexDirection: 'row', gap: 4, alignItems: 'center'},
+          children: [
+            this.stripeProdPriceInput,
+            new xb.UIButton({
+              label: 'Create',
+              style: {
+                fontSize: 9,
+                fontWeight: 'bold',
+                paddingLeft: 10,
+                paddingRight: 10,
+                paddingTop: 5,
+                paddingBottom: 5,
+                borderRadius: 7,
+                backgroundColor: stripeColor,
+                color: '#ffffff',
+              },
+              onClick: () => {
+                void this.handleCreateStripeProduct();
+              },
+            }),
+          ],
+        }),
+      ],
+    });
+    this.stripeProdFormPanel.visible = this.stripeAddProductOpen;
+    this.stripeProductsListPanel = new xb.UIPanel({
+      style: {width: '100%', flexDirection: 'column', gap: 4},
+    });
+
+    const stripeBox = new xb.UIPanel({
+      style: {
+        width: '100%',
+        flexDirection: 'column',
+        gap: 4,
+        padding: 8,
+        borderRadius: 10,
+        backgroundColor: p.panelBg,
+        borderWidth: 1,
+        borderColor: stripeColor,
+      },
+      children: [
+        new xb.UIPanel({
+          style: {width: '100%', flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center'},
+          children: [
+            new xb.UIText({
+              text: 'STRIPE CONNECT DESTINATION (v2)',
+              style: {fontSize: 9, fontWeight: 'bold', color: stripeColor},
+            }),
+            new xb.UIButton({
+              label: 'Use Rail',
+              style: {
+                fontSize: 9,
+                fontWeight: 'bold',
+                paddingLeft: 7,
+                paddingRight: 7,
+                paddingTop: 3,
+                paddingBottom: 3,
+                borderRadius: 6,
+                backgroundColor: p.indigoSoft,
+                color: stripeColor,
+              },
+              onClick: () => this.loadStripeDestinationForPayout(),
+            }),
+          ],
+        }),
+        this.stripeAccountText,
+        this.stripeStatusText,
+        new xb.UIPanel({
+          style: {width: '100%', flexDirection: 'row', gap: 4},
+          children: [
+            this.stripeActionBtn,
+            new xb.UIButton({
+              label: 'Onboard',
+              style: {
+                flexGrow: 1,
+                fontSize: 9,
+                fontWeight: 'bold',
+                paddingTop: 5,
+                paddingBottom: 5,
+                borderRadius: 7,
+                backgroundColor: p.panelInset,
+                color: p.textPrimary,
+                borderWidth: 1,
+                borderColor: stripeColor,
+              },
+              onClick: () => {
+                void this.handleStripeLinkAction('onboard');
+              },
+            }),
+            new xb.UIButton({
+              label: 'Subscribe',
+              style: {
+                flexGrow: 1,
+                fontSize: 9,
+                paddingTop: 5,
+                paddingBottom: 5,
+                borderRadius: 7,
+                backgroundColor: p.panelInset,
+                color: p.textSecondary,
+              },
+              onClick: () => {
+                void this.handleStripeLinkAction('subscribe');
+              },
+            }),
+            new xb.UIButton({
+              label: 'Portal',
+              style: {
+                fontSize: 9,
+                paddingLeft: 7,
+                paddingRight: 7,
+                paddingTop: 5,
+                paddingBottom: 5,
+                borderRadius: 7,
+                backgroundColor: p.panelInset,
+                color: p.textSecondary,
+              },
+              onClick: () => {
+                void this.handleStripeLinkAction('portal');
+              },
+            }),
+          ],
+        }),
+        new xb.UIPanel({style: {width: '100%', height: 1, backgroundColor: p.divider}}),
+        new xb.UIPanel({
+          style: {width: '100%', flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', gap: 4},
+          children: [
+            new xb.UIText({
+              text: 'STOREFRONT PRODUCTS',
+              style: {fontSize: 9, fontWeight: 'bold', color: p.textSecondary},
+            }),
+            new xb.UIPanel({
+              style: {flexDirection: 'row', gap: 4},
+              children: [
+                new xb.UIButton({
+                  label: 'Refresh',
+                  style: {
+                    fontSize: 9,
+                    paddingLeft: 6,
+                    paddingRight: 6,
+                    paddingTop: 3,
+                    paddingBottom: 3,
+                    borderRadius: 6,
+                    backgroundColor: p.panelInset,
+                    color: p.textMuted,
+                  },
+                  onClick: () => {
+                    void this.refreshStripeProducts(true);
+                  },
+                }),
+                this.stripeProdToggleBtn,
+              ],
+            }),
+          ],
+        }),
+        this.stripeProdFormPanel,
+        this.stripeProductsListPanel,
+      ],
+    });
+
     this.destPanel = new xb.UIPanel({
       style: {width: '100%', flexDirection: 'column', gap: 6},
       children: [
+        stripeBox,
         this.connectWalletBtn,
         new xb.UIPanel({
           style: {width: '100%', flexDirection: 'row', gap: 6},
@@ -2412,12 +3870,13 @@ class NeuralPayScene extends xb.Script {
       label: this.state.layoutMode === 'compact' ? this.t.deckView : this.t.compact,
       icon: 'fit_screen',
       style: {
-        fontSize: 10,
+        flexGrow: 1,
+        fontSize: 11,
         fontWeight: 'bold',
-        paddingLeft: 7,
-        paddingRight: 7,
-        paddingTop: 5,
-        paddingBottom: 5,
+        paddingLeft: 10,
+        paddingRight: 10,
+        paddingTop: 6,
+        paddingBottom: 6,
         borderRadius: 9,
         backgroundColor: p.cyanSoft,
         color: p.cyan,
@@ -2428,12 +3887,12 @@ class NeuralPayScene extends xb.Script {
     this.langToggleBtn = new xb.UIButton({
       label: this.t.langToggleLabel,
       style: {
-        fontSize: 10,
+        fontSize: 11,
         fontWeight: 'bold',
-        paddingLeft: 7,
-        paddingRight: 7,
-        paddingTop: 5,
-        paddingBottom: 5,
+        paddingLeft: 10,
+        paddingRight: 10,
+        paddingTop: 6,
+        paddingBottom: 6,
         borderRadius: 9,
         backgroundColor: p.indigoSoft,
         color: p.indigo,
@@ -2444,13 +3903,13 @@ class NeuralPayScene extends xb.Script {
     });
 
     return new xb.UICard({
-      size: {width: 0.49, height: 'auto'},
+      size: {width: 0.56, height: 0.72},
       manipulation: true,
       edge: true,
       style: {
         flexDirection: 'column',
-        gap: 9,
-        padding: 15,
+        gap: 10,
+        padding: 18,
         backgroundColor: p.cardBg,
         borderRadius: 22,
         borderWidth: 1,
@@ -2465,15 +3924,24 @@ class NeuralPayScene extends xb.Script {
             alignItems: 'center',
           },
           children: [
-            new xb.UIText({
-              text: this.t.vaultTitle,
-              style: {fontSize: 18, fontWeight: 'bold', color: p.textPrimary},
+            new xb.UIPanel({
+              style: {flexDirection: 'column', gap: 1},
+              children: [
+                new xb.UIText({
+                  text: this.t.vaultTitle,
+                  style: {fontSize: 19, fontWeight: 'bold', color: p.textPrimary},
+                }),
+                new xb.UIText({
+                  text: 'Balances, signals, swaps & linked accounts',
+                  style: {fontSize: 10, color: p.textMuted},
+                }),
+              ],
             }),
             badgeWrap,
           ],
         }),
         new xb.UIPanel({
-          style: {width: '100%', flexDirection: 'row', gap: 4},
+          style: {width: '100%', flexDirection: 'row', gap: 5},
           children: [
             this.makeTabButton(this.t.tabVault, 'vault'),
             this.makeTabButton(this.t.tabSignals, 'signals'),
@@ -2482,64 +3950,94 @@ class NeuralPayScene extends xb.Script {
             this.makeTabButton(this.t.tabDest, 'dest'),
           ],
         }),
-        this.vaultPanel,
-        this.signalsPanel,
-        this.swapPanel,
-        this.sweepsPanel,
-        this.destPanel,
-        new xb.UIPanel({style: {width: '100%', height: 1, backgroundColor: p.divider}}),
-        new xb.UIPanel({
+        new xb.UIScrollView({
+          ariaLabel: 'Vault workspace sections',
           style: {
             width: '100%',
-            flexDirection: 'row',
-            justifyContent: 'space-between',
-            alignItems: 'center',
-            gap: 4,
+            flexGrow: 1,
+            flexBasis: 0,
+            minHeight: 200,
+            gap: 10,
           },
           children: [
+            this.vaultPanel,
+            this.signalsPanel,
+            this.swapPanel,
+            this.sweepsPanel,
+            this.destPanel,
+          ],
+        }),
+        new xb.UIPanel({style: {width: '100%', height: 1, backgroundColor: p.divider}}),
+        new xb.UIPanel({
+          style: {width: '100%', flexDirection: 'column', gap: 6},
+          children: [
             new xb.UIPanel({
-              style: {flexDirection: 'row', alignItems: 'center', gap: 4},
+              style: {
+                width: '100%',
+                flexDirection: 'row',
+                justifyContent: 'space-between',
+                alignItems: 'center',
+                gap: 6,
+              },
               children: [
-                new xb.UIText({text: this.t.audio, style: {fontSize: 10, color: p.textMuted}}),
-                soundToggle,
+                new xb.UIPanel({
+                  style: {flexDirection: 'row', alignItems: 'center', gap: 6},
+                  children: [
+                    new xb.UIText({text: this.t.audio, style: {fontSize: 11, color: p.textSecondary}}),
+                    soundToggle,
+                  ],
+                }),
+                this.langToggleBtn,
+                new xb.UIButton({
+                  label:
+                    this.state.theme === 'obsidian'
+                      ? 'Daylight'
+                      : this.state.theme === 'daylight'
+                        ? 'Champagne'
+                        : 'Obsidian',
+                  icon: this.state.theme === 'champagne' ? 'dark_mode' : 'light_mode',
+                  style: {
+                    flexGrow: 1,
+                    fontSize: 11,
+                    fontWeight: 'bold',
+                    paddingLeft: 10,
+                    paddingRight: 10,
+                    paddingTop: 6,
+                    paddingBottom: 6,
+                    borderRadius: 9,
+                    backgroundColor: p.goldSoft,
+                    color: p.gold,
+                  },
+                  onClick: () => this.toggleTheme(),
+                }),
               ],
             }),
-            this.layoutToggleBtn,
-            this.langToggleBtn,
-            new xb.UIButton({
-              label: this.state.theme === 'obsidian' ? 'Champagne' : 'Obsidian',
-              icon: this.state.theme === 'obsidian' ? 'light_mode' : 'dark_mode',
-              style: {
-                fontSize: 10,
-                fontWeight: 'bold',
-                paddingLeft: 7,
-                paddingRight: 7,
-                paddingTop: 5,
-                paddingBottom: 5,
-                borderRadius: 9,
-                backgroundColor: p.goldSoft,
-                color: p.gold,
-              },
-              onClick: () => this.toggleTheme(),
-            }),
-            new xb.UIButton({
-              label: this.t.reset,
-              icon: 'restart_alt',
-              style: {
-                fontSize: 10,
-                paddingLeft: 6,
-                paddingRight: 6,
-                paddingTop: 5,
-                paddingBottom: 5,
-                borderRadius: 9,
-                backgroundColor: p.panelBg,
-                color: p.textSecondary,
-              },
-              onClick: () => {
-                soundFx.playTick(560);
-                this.positionCardsDefault();
-                this.setActionStatus('Spatial workspace layout reset.', this.p.cyan);
-              },
+            new xb.UIPanel({
+              style: {width: '100%', flexDirection: 'row', gap: 6},
+              children: [
+                this.layoutToggleBtn,
+                new xb.UIButton({
+                  label: this.t.reset,
+                  icon: 'restart_alt',
+                  style: {
+                    flexGrow: 1,
+                    fontSize: 11,
+                    fontWeight: 'bold',
+                    paddingLeft: 10,
+                    paddingRight: 10,
+                    paddingTop: 6,
+                    paddingBottom: 6,
+                    borderRadius: 9,
+                    backgroundColor: p.panelBg,
+                    color: p.textSecondary,
+                  },
+                  onClick: () => {
+                    soundFx.playTick(560);
+                    this.positionCardsDefault();
+                    this.setActionStatus('Spatial workspace layout reset.', this.p.cyan);
+                  },
+                }),
+              ],
             }),
           ],
         }),
@@ -2921,6 +4419,10 @@ class NeuralPayScene extends xb.Script {
       text: this.statusBanner,
       style: {fontSize: 11, color: this.statusBannerColor || p.textMuted, textAlign: 'center'},
     });
+    this.gatewayStatusText = new xb.UIText({
+      text: 'SEPA / SWIFT Gateway · Checking…',
+      style: {fontSize: 10, color: p.textMuted, textAlign: 'center'},
+    });
 
     this.batchToggleBtn = new xb.UIButton({
       label: this.batchMode ? this.t.single : this.t.batchCsv,
@@ -3257,13 +4759,13 @@ class NeuralPayScene extends xb.Script {
     });
 
     return new xb.UICard({
-      size: {width: 0.56, height: 'auto'},
+      size: {width: 0.58, height: 0.72},
       manipulation: true,
       edge: true,
       style: {
         flexDirection: 'column',
-        gap: 8,
-        padding: 17,
+        gap: 10,
+        padding: 18,
         backgroundColor: p.cardBg,
         borderRadius: 24,
         borderWidth: 1,
@@ -3276,11 +4778,11 @@ class NeuralPayScene extends xb.Script {
             flexDirection: 'row',
             justifyContent: 'space-between',
             alignItems: 'center',
-            gap: 6,
+            gap: 8,
           },
           children: [
             new xb.UIPanel({
-              style: {flexDirection: 'column', gap: 1},
+              style: {flexDirection: 'column', gap: 2},
               children: [
                 new xb.UIText({
                   text: this.t.payoutTitle,
@@ -3290,22 +4792,46 @@ class NeuralPayScene extends xb.Script {
               ],
             }),
             new xb.UIPanel({
-              style: {flexDirection: 'row', alignItems: 'center', gap: 7},
+              style: {flexDirection: 'row', alignItems: 'center', gap: 8},
               children: [
                 this.batchToggleBtn,
                 new xb.UIText({
                   text: this.t.live,
-                  style: {fontSize: 11, color: p.textSecondary},
+                  style: {fontSize: 11, fontWeight: 'bold', color: p.textSecondary},
                 }),
                 this.liveToggle,
               ],
             }),
           ],
         }),
-        this.pinLockPanel,
-        this.singlePayoutPanel,
-        this.batchPanel,
-        this.actionStatusText,
+        new xb.UIPanel({style: {width: '100%', height: 1, backgroundColor: p.divider}}),
+        new xb.UIScrollView({
+          ariaLabel: 'Payout composer form',
+          style: {
+            width: '100%',
+            flexGrow: 1,
+            flexBasis: 0,
+            minHeight: 200,
+            gap: 9,
+          },
+          children: [this.pinLockPanel, this.singlePayoutPanel, this.batchPanel],
+        }),
+        new xb.UIPanel({
+          style: {
+            width: '100%',
+            flexDirection: 'column',
+            gap: 3,
+            paddingLeft: 10,
+            paddingRight: 10,
+            paddingTop: 7,
+            paddingBottom: 7,
+            borderRadius: 10,
+            backgroundColor: p.panelInset,
+            borderWidth: 1,
+            borderColor: p.divider,
+          },
+          children: [this.actionStatusText, this.gatewayStatusText],
+        }),
       ],
     });
   }
@@ -3339,11 +4865,13 @@ class NeuralPayScene extends xb.Script {
       options: [
         {value: 'all', label: 'Filter: All Receipts'},
         {value: 'iban', label: 'Filter: IBAN Transfers'},
+        {value: 'stripe', label: 'Filter: Stripe Connect'},
         {value: 'crypto', label: 'Filter: Crypto Wallets'},
         {value: 'authorized', label: 'Filter: Live Authorized'},
         {value: 'sweep', label: 'Filter: Auto-Sweeps'},
         {value: 'payroll', label: 'Filter: Payroll & Batch'},
         {value: 'swap', label: 'Filter: Swaps & Rebalances'},
+        {value: 'audit', label: 'Filter: FraudGuard Audit'},
       ],
       value: this.activeLedgerFilter,
       style: {width: '100%', fontSize: 12},
@@ -3414,13 +4942,13 @@ class NeuralPayScene extends xb.Script {
     });
 
     return new xb.UICard({
-      size: {width: 0.47, height: 0.7},
+      size: {width: 0.54, height: 0.72},
       manipulation: true,
       edge: true,
       style: {
         flexDirection: 'column',
-        gap: 8,
-        padding: 16,
+        gap: 10,
+        padding: 18,
         backgroundColor: p.cardBg,
         borderRadius: 22,
         borderWidth: 1,
@@ -3435,9 +4963,18 @@ class NeuralPayScene extends xb.Script {
             alignItems: 'center',
           },
           children: [
-            new xb.UIText({
-              text: this.t.ledgerTitle,
-              style: {fontSize: 18, fontWeight: 'bold', color: p.textPrimary},
+            new xb.UIPanel({
+              style: {flexDirection: 'column', gap: 1},
+              children: [
+                new xb.UIText({
+                  text: this.t.ledgerTitle,
+                  style: {fontSize: 19, fontWeight: 'bold', color: p.textPrimary},
+                }),
+                new xb.UIText({
+                  text: 'Receipts, FX feed, audit log & exports',
+                  style: {fontSize: 10, color: p.textMuted},
+                }),
+              ],
             }),
             this.ledgerCountText,
           ],
@@ -3472,6 +5009,7 @@ class NeuralPayScene extends xb.Script {
         }),
         this.ledgerFilterDropdown,
         this.ledgerScroll,
+        this.buildMonthlyStatementBox(p),
         new xb.UIPanel({
           style: {width: '100%', flexDirection: 'row', gap: 7},
           children: [this.exportCsvBtn, this.exportXmlBtn],
@@ -3493,6 +5031,17 @@ class NeuralPayScene extends xb.Script {
                 color: p.textMuted,
               },
               onClick: () => {
+                if (this.activeLedgerFilter === 'audit') {
+                  const ids = this.state.auditLog.map((ev) => ev.id);
+                  this.state.auditLog = [];
+                  saveState(this.state);
+                  if (this.cloudUser) void clearAuditEventsCloud(this.cloudUser, ids);
+                  this.refreshStatementPackUI();
+                  this.rebuildLedger();
+                  soundFx.playTick(480);
+                  this.setActionStatus('FraudGuard audit log cleared.', this.p.textMuted);
+                  return;
+                }
                 this.state.history = [];
                 saveState(this.state);
                 this.rebuildLedger();
@@ -3549,6 +5098,27 @@ class NeuralPayScene extends xb.Script {
       volatilityScale: this.mcVolScale,
       steps: 32,
     });
+    if (this.mcCompareEnabled) {
+      const preset =
+        REBALANCE_PRESETS.find((r) => r.id === this.mcComparePresetId) ?? REBALANCE_PRESETS[0];
+      const totalEur = totalBalanceEur(this.state.balances, this.rates);
+      const cmpBalances: Balances = {
+        EUR: (totalEur * preset.weights.EUR) / (this.rates.EUR || 1),
+        USDC: (totalEur * preset.weights.USDC) / (this.rates.USDC || 1),
+        BTC: (totalEur * preset.weights.BTC) / (this.rates.BTC || 1),
+        ETH: (totalEur * preset.weights.ETH) / (this.rates.ETH || 1),
+      };
+      this.mcCompareResult = runMonteCarloSimulation({
+        balances: cmpBalances,
+        rates: this.rates,
+        horizonDays: this.mcHorizonDays,
+        iterations: this.mcIterations,
+        volatilityScale: this.mcVolScale,
+        steps: 32,
+      });
+    } else {
+      this.mcCompareResult = null;
+    }
     this.refreshMonteCarloUI();
     if (this.signalsSubTab === 'montecarlo') {
       this.applyMonteCarloToChart();
@@ -3579,6 +5149,11 @@ class NeuralPayScene extends xb.Script {
     });
     this.mcVolLabel.text = `Volatility Stress: ${this.mcVolScale.toFixed(1)}×`;
 
+    const cmpPreset =
+      REBALANCE_PRESETS.find((r) => r.id === this.mcComparePresetId) ?? REBALANCE_PRESETS[0];
+    this.mcComparePresetBtn.label = cmpPreset.label.split(' (')[0];
+    this.mcComparePanel.visible = this.mcCompareEnabled;
+
     const mc = this.mcResult;
     if (!mc) return;
     const sign = mc.expectedReturnPct >= 0 ? '+' : '';
@@ -3594,19 +5169,40 @@ class NeuralPayScene extends xb.Script {
     this.mcBacktestText.text = `Backtest: ${btSign}${mc.backtestReturnPct.toFixed(1)}%  ·  Max DD -${mc.backtestMaxDrawdownPct.toFixed(1)}%`;
     this.mcBacktestText.style.color = mc.backtestReturnPct >= 0 ? p.cyan : p.amber;
     this.mcMetaText.text = `${mc.iterations} correlated GBM paths · ${mc.horizonDays === 365 ? '1Y' : `${mc.horizonDays}D`} horizon`;
+
+    if (this.mcCompareEnabled && this.mcCompareResult) {
+      const b = this.mcCompareResult;
+      const presetName = cmpPreset.label.split(' (')[0];
+      const dP50 = b.p50EndEur - mc.p50EndEur;
+      const dPct = mc.p50EndEur > 0 ? (dP50 / mc.p50EndEur) * 100 : 0;
+      const dVol = b.portfolioVolAnnualPct - mc.portfolioVolAnnualPct;
+      const dSign = dP50 >= 0 ? '+' : '';
+      const vSign = dVol >= 0 ? '+' : '';
+      this.mcCompareHeaderText.text = `A: Current Vault  vs  B: ${presetName}`;
+      this.mcCompareRowAText.text = `A  P50 ${formatEur(mc.p50EndEur)} · ${mc.probProfitPct.toFixed(0)}% odds · VaR ${formatEur(mc.var95Eur)}`;
+      this.mcCompareRowBText.text = `B  P50 ${formatEur(b.p50EndEur)} · ${b.probProfitPct.toFixed(0)}% odds · VaR ${formatEur(b.var95Eur)}`;
+      this.mcCompareDeltaText.text = `Δ P50: ${dSign}${formatEur(dP50)} (${dSign}${dPct.toFixed(1)}%) · Vol Δ ${vSign}${dVol.toFixed(1)}%`;
+      this.mcCompareDeltaText.style.color = dP50 >= 0 ? p.emerald : p.amber;
+    }
   }
 
   private applyMonteCarloToChart() {
     const mc = this.mcResult;
     if (!mc) return;
-    this.ribbonChart.setMonteCarloFan(mc, this.mcShowBacktest);
+    const cmpPreset =
+      REBALANCE_PRESETS.find((r) => r.id === this.mcComparePresetId) ?? REBALANCE_PRESETS[0];
+    const cmpSeries =
+      this.mcCompareEnabled && this.mcCompareResult ? this.mcCompareResult.p50Series : undefined;
+    const cmpLabel = cmpSeries ? cmpPreset.label.split(' (')[0] : undefined;
+    this.ribbonChart.setMonteCarloFan(mc, this.mcShowBacktest, cmpSeries, cmpLabel);
     this.ribbonChart.setBalances(this.state.balances, this.rates);
     const label = mc.horizonDays === 365 ? '1Y' : `${mc.horizonDays}D`;
     const sign = mc.expectedReturnPct >= 0 ? '+' : '';
     const btTag = this.mcShowBacktest ? 'BACKTEST + ' : '';
-    this.chartCaptionTitle.text = `${btTag}MONTE CARLO · ${label} · P50 ${sign}${mc.expectedReturnPct.toFixed(1)}%`;
+    const cmpTag = cmpLabel ? ` vs ${cmpLabel.toUpperCase()}` : '';
+    this.chartCaptionTitle.text = `${btTag}MONTE CARLO · ${label} · P50 ${sign}${mc.expectedReturnPct.toFixed(1)}%${cmpTag}`;
     this.chartCaptionTitle.style.color = this.p.gold;
-    this.defaultChartCaptionMeta = `Hover for ${this.mcShowBacktest ? 'Backtest / ' : ''}P10-P90  |  Click to cycle horizon  (${mc.iterations} paths)`;
+    this.defaultChartCaptionMeta = `Hover for ${cmpLabel ? 'A vs B / ' : this.mcShowBacktest ? 'Backtest / ' : ''}P10-P90  |  Click to cycle horizon  (${mc.iterations} paths)`;
     this.chartCaptionMeta.text = this.defaultChartCaptionMeta;
   }
 
@@ -4305,6 +5901,7 @@ class NeuralPayScene extends xb.Script {
     const hashed = await hashPinWithSalt(attempt, this.state.pinSalt);
     if (hashed !== this.state.pinHash) {
       soundFx.playError();
+      this.recordAuditEvent('FG-007', 'LOCK', 'PIN Unlock', 'Incorrect 4-digit vault PIN entered');
       this.pinUnlockValue = '';
       this.pinUnlockInput.value = '';
       this.pinUnlockErrorText.text = 'Incorrect PIN. Please try again.';
@@ -4320,9 +5917,35 @@ class NeuralPayScene extends xb.Script {
     this.setActionStatus('Vault unlocked. Payouts and scheduled runs enabled.', this.p.emerald);
   }
 
+  private recordAuditEvent(
+    ruleId: string,
+    severity: FraudGuardSeverity,
+    action: string,
+    reason: string,
+    targetMasked?: string,
+  ) {
+    const ev: FraudGuardEvent = {
+      id: `fg-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
+      timestamp: Date.now(),
+      ruleId,
+      severity,
+      action,
+      reason: reason.slice(0, 140),
+      targetMasked,
+    };
+    this.state.auditLog = [ev, ...this.state.auditLog].slice(0, 100);
+    saveState(this.state);
+    if (this.cloudUser) void pushAuditEventDoc(this.cloudUser, ev);
+    this.refreshStatementPackUI();
+    if (this.activeLedgerFilter === 'audit') {
+      this.rebuildLedger();
+    }
+  }
+
   private ensureUnlocked(): boolean {
     if (this.pinLocked && this.state.pinHash && this.state.pinSalt) {
       soundFx.playError();
+      this.recordAuditEvent('FG-007', 'LOCK', 'Vault Guard', 'Attempted action while vault is PIN-locked');
       this.setActionStatus('Vault is locked. Enter your 4-digit PIN first.', this.p.red);
       return false;
     }
@@ -4333,8 +5956,14 @@ class NeuralPayScene extends xb.Script {
     const spent = computeDailyOutgoingEur(this.state.history);
     const cap = this.state.dailyCapEur;
     if (spent + amountEur > cap + 0.001) {
+      const remaining = Math.max(0, cap - spent);
+      this.recordAuditEvent(
+        'FG-008',
+        'THROTTLE',
+        'Daily Cap',
+        `${formatEur(amountEur)} exceeds remaining ${formatEur(remaining)} of ${formatEur(cap)}`,
+      );
       if (announce) {
-        const remaining = Math.max(0, cap - spent);
         soundFx.playError();
         this.setActionStatus(
           `Blocked by daily cap (${formatEur(remaining)} remaining of ${formatEur(cap)}).`,
@@ -4358,6 +5987,12 @@ class NeuralPayScene extends xb.Script {
         if (!file) return;
         if (file.size > MAX_CSV_BYTES) {
           soundFx.playError();
+          this.recordAuditEvent(
+            'FG-009',
+            'BLOCK',
+            'CSV Batch Import',
+            `Rejected oversized CSV (${Math.round(file.size / 1024)} KB > 256 KB limit)`,
+          );
           this.setActionStatus('CSV rejected: file exceeds 256 KB safety limit.', this.p.red);
           return;
         }
@@ -4460,6 +6095,12 @@ class NeuralPayScene extends xb.Script {
     if (!this.checkDailyCap(totalGross, true)) return;
     if (totalGross > this.state.balances.EUR) {
       soundFx.playError();
+      this.recordAuditEvent(
+        'FG-011',
+        'BLOCK',
+        'Batch Payout',
+        `Insufficient EUR balance (${formatEur(totalGross)} required)`,
+      );
       this.setActionStatus(
         `Insufficient EUR balance for batch (${formatEur(totalGross)} needed).`,
         this.p.red,
@@ -4520,6 +6161,593 @@ class NeuralPayScene extends xb.Script {
     );
   }
 
+  private buildCloudSyncBox(p: ThemePalette): xb.UIPanel {
+    this.cloudStatusText = new xb.UIText({
+      text: 'Cloud Sync · Local only',
+      style: {fontSize: 9, fontWeight: 'bold', color: p.textSecondary},
+    });
+    this.cloudSignInBtn = new xb.UIButton({
+      label: 'Sign in with Google',
+      ariaLabel: 'Sign in with Google for Firestore cloud sync',
+      style: {
+        flexGrow: 1,
+        fontSize: 9,
+        fontWeight: 'bold',
+        paddingTop: 5,
+        paddingBottom: 5,
+        borderRadius: 7,
+        backgroundColor: p.cyanSoft,
+        color: p.cyan,
+      },
+      onClick: () => {
+        void this.handleGoogleSignIn();
+      },
+    });
+    this.cloudSyncNowBtn = new xb.UIButton({
+      label: 'Sync Now',
+      ariaLabel: 'Sync payouts, standing orders, and audit logs to Firestore',
+      style: {
+        flexGrow: 1,
+        fontSize: 9,
+        fontWeight: 'bold',
+        paddingTop: 5,
+        paddingBottom: 5,
+        borderRadius: 7,
+        backgroundColor: p.emeraldSoft,
+        color: p.emerald,
+      },
+      onClick: () => {
+        void this.syncWithCloud('manual');
+      },
+    });
+    this.cloudSignOutBtn = new xb.UIButton({
+      label: 'Sign Out',
+      ariaLabel: 'Sign out of cloud sync account',
+      style: {
+        fontSize: 9,
+        paddingLeft: 8,
+        paddingRight: 8,
+        paddingTop: 5,
+        paddingBottom: 5,
+        borderRadius: 7,
+        backgroundColor: p.panelInset,
+        color: p.textMuted,
+      },
+      onClick: () => {
+        void this.handleGoogleSignOut();
+      },
+    });
+    return new xb.UIPanel({
+      style: {
+        width: '100%',
+        flexDirection: 'column',
+        gap: 5,
+        padding: 8,
+        borderRadius: 10,
+        backgroundColor: p.panelBg,
+        borderWidth: 1,
+        borderColor: p.panelBorder,
+      },
+      children: [
+        this.cloudStatusText,
+        new xb.UIPanel({
+          style: {width: '100%', flexDirection: 'row', gap: 5},
+          children: [this.cloudSignInBtn, this.cloudSyncNowBtn, this.cloudSignOutBtn],
+        }),
+      ],
+    });
+  }
+
+  private refreshCloudUI() {
+    if (!this.cloudStatusText) return;
+    const p = this.p;
+    const signedIn = Boolean(this.cloudUser && this.cloudUser.emailVerified);
+    this.cloudSignInBtn.visible = !signedIn;
+    this.cloudSyncNowBtn.visible = signedIn;
+    this.cloudSignOutBtn.visible = signedIn;
+    if (this.cloudSyncing) {
+      this.cloudStatusText.text = 'Cloud Sync · Syncing…';
+      this.cloudStatusText.style.color = p.cyan;
+      return;
+    }
+    if (!signedIn) {
+      this.cloudStatusText.text = this.cloudUser
+        ? 'Cloud Sync · Verify email to enable sync'
+        : 'Cloud Sync · Local only (sign in to sync across devices)';
+      this.cloudStatusText.style.color = p.textMuted;
+      return;
+    }
+    const email = this.cloudUser?.email || 'Verified account';
+    const shortEmail = email.length > 26 ? `${email.slice(0, 14)}…${email.slice(-10)}` : email;
+    const syncedTag = this.cloudLastSyncedAt
+      ? ` · ${formatTimeAgo(this.cloudLastSyncedAt)}`
+      : '';
+    this.cloudStatusText.text = `Synced · ${shortEmail}${syncedTag}`;
+    this.cloudStatusText.style.color = p.emerald;
+  }
+
+  private async handleGoogleSignIn() {
+    try {
+      this.cloudSyncing = true;
+      this.refreshCloudUI();
+      const user = await signInWithGoogle();
+      this.cloudUser = user;
+      soundFx.playTick(760);
+      if (user.emailVerified) {
+        await this.syncWithCloud('manual');
+      } else {
+        this.cloudSyncing = false;
+        this.refreshCloudUI();
+        this.setActionStatus('Please verify your Google email before syncing.', this.p.amber);
+      }
+    } catch (err) {
+      this.cloudSyncing = false;
+      this.refreshCloudUI();
+      soundFx.playError();
+      const msg = err instanceof Error ? err.message : 'Google sign-in cancelled.';
+      this.setActionStatus(msg.slice(0, 80), this.p.amber);
+    }
+  }
+
+  private async handleGoogleSignOut() {
+    try {
+      await signOutAccount();
+      this.cloudUser = null;
+      this.cloudLastSyncedAt = 0;
+      this.refreshCloudUI();
+      soundFx.playTick(480);
+      this.setActionStatus('Signed out. Data remains available locally.', this.p.textMuted);
+    } catch {
+      soundFx.playError();
+    }
+  }
+
+  private async syncWithCloud(mode: 'auto' | 'manual') {
+    const user = this.cloudUser;
+    if (!user || !user.emailVerified || this.cloudSyncing) return;
+    this.cloudSyncing = true;
+    this.refreshCloudUI();
+    try {
+      const snap = await pullCloudSnapshot(user);
+      const isEmptyCloud =
+        snap.payouts.length === 0 &&
+        snap.standingOrders.length === 0 &&
+        snap.executions.length === 0 &&
+        snap.auditEvents.length === 0;
+
+      if (isEmptyCloud && (this.state.history.length > 0 || this.state.scheduledPayments.length > 0)) {
+        await pushLocalSnapshotToCloud(user, this.state);
+      } else {
+        // Merge by ID (remote wins for records not seen locally; keep local-only items too)
+        if (snap.payouts.length > 0) {
+          const map = new Map<string, TransferRecord>();
+          for (const tx of this.state.history) map.set(tx.id, tx);
+          for (const tx of snap.payouts) map.set(tx.id, tx);
+          this.state.history = Array.from(map.values())
+            .sort((a, b) => b.timestamp - a.timestamp)
+            .slice(0, 40);
+        }
+        if (snap.standingOrders.length > 0) {
+          const map = new Map<string, ScheduledPayment>();
+          for (const o of this.state.scheduledPayments) map.set(o.id, o);
+          for (const o of snap.standingOrders) map.set(o.id, o);
+          this.state.scheduledPayments = Array.from(map.values()).slice(0, 12);
+        }
+        if (snap.executions.length > 0) {
+          const map = new Map<string, StandingOrderExecution>();
+          for (const ex of this.state.standingOrderExecutions) map.set(ex.id, ex);
+          for (const ex of snap.executions) map.set(ex.id, ex);
+          this.state.standingOrderExecutions = Array.from(map.values())
+            .sort((a, b) => b.executedAt - a.executedAt)
+            .slice(0, 100);
+        }
+        if (snap.auditEvents.length > 0) {
+          const map = new Map<string, FraudGuardEvent>();
+          for (const ev of this.state.auditLog) map.set(ev.id, ev);
+          for (const ev of snap.auditEvents) map.set(ev.id, ev);
+          this.state.auditLog = Array.from(map.values())
+            .sort((a, b) => b.timestamp - a.timestamp)
+            .slice(0, 100);
+        }
+        saveState(this.state);
+        if (mode === 'manual') {
+          await pushLocalSnapshotToCloud(user, this.state);
+        }
+      }
+
+      this.cloudLastSyncedAt = Date.now();
+      this.rebuildPayrollList();
+      this.rebuildLedger();
+      this.refreshStatementPackUI();
+      if (mode === 'manual') {
+        soundFx.playTick(800);
+        this.setActionStatus(
+          `Cloud sync complete · ${this.state.history.length} payouts, ${this.state.scheduledPayments.length} orders, ${this.state.auditLog.length} audit events.`,
+          this.p.emerald,
+        );
+      }
+    } catch (err) {
+      if (mode === 'manual') {
+        soundFx.playError();
+        this.setActionStatus('Cloud sync failed. Check rules or network connection.', this.p.red);
+      }
+      console.error('Cloud sync error:', err);
+    } finally {
+      this.cloudSyncing = false;
+      this.refreshCloudUI();
+    }
+  }
+
+  private buildMonthlyStatementBox(p: ThemePalette): xb.UIPanel {
+    this.statementMonthText = new xb.UIText({
+      text: formatMonthLabel(this.selectedStatementMonth),
+      style: {fontSize: 11, fontWeight: 'bold', color: p.textPrimary},
+    });
+    this.statementSummaryText = new xb.UIText({
+      text: '0 payouts · €0.00 gross · 0 pain.001',
+      style: {fontSize: 10, color: p.textMuted},
+    });
+    return new xb.UIPanel({
+      style: {
+        width: '100%',
+        flexDirection: 'column',
+        gap: 6,
+        padding: 10,
+        borderRadius: 11,
+        backgroundColor: p.panelBg,
+        borderWidth: 1,
+        borderColor: p.panelBorder,
+      },
+      children: [
+        new xb.UIPanel({
+          style: {
+            width: '100%',
+            flexDirection: 'row',
+            justifyContent: 'space-between',
+            alignItems: 'center',
+          },
+          children: [
+            new xb.UIText({
+              text: 'MONTHLY STATEMENT PACK',
+              style: {fontSize: 9, fontWeight: 'bold', color: p.indigo},
+            }),
+            new xb.UIPanel({
+              style: {flexDirection: 'row', alignItems: 'center', gap: 5},
+              children: [
+                new xb.UIButton({
+                  label: '‹',
+                  ariaLabel: 'Previous statement month',
+                  style: {
+                    fontSize: 10,
+                    paddingLeft: 6,
+                    paddingRight: 6,
+                    paddingTop: 1,
+                    paddingBottom: 1,
+                    borderRadius: 5,
+                    backgroundColor: p.panelInset,
+                    color: p.textSecondary,
+                  },
+                  onClick: () => this.shiftStatementMonth(1),
+                }),
+                this.statementMonthText,
+                new xb.UIButton({
+                  label: '›',
+                  ariaLabel: 'Next statement month',
+                  style: {
+                    fontSize: 10,
+                    paddingLeft: 6,
+                    paddingRight: 6,
+                    paddingTop: 1,
+                    paddingBottom: 1,
+                    borderRadius: 5,
+                    backgroundColor: p.panelInset,
+                    color: p.textSecondary,
+                  },
+                  onClick: () => this.shiftStatementMonth(-1),
+                }),
+              ],
+            }),
+          ],
+        }),
+        this.statementSummaryText,
+        new xb.UIPanel({
+          style: {width: '100%', flexDirection: 'row', gap: 5},
+          children: [
+            new xb.UIButton({
+              label: 'Stmt CSV',
+              ariaLabel: 'Download monthly statement CSV',
+              style: {
+                flexGrow: 1,
+                fontSize: 9,
+                fontWeight: 'bold',
+                paddingTop: 4,
+                paddingBottom: 4,
+                borderRadius: 7,
+                backgroundColor: p.goldSoft,
+                color: p.gold,
+              },
+              onClick: () => this.exportMonthlyCsv(),
+            }),
+            new xb.UIButton({
+              label: 'pain.001 XML',
+              ariaLabel: 'Download monthly batch SEPA pain.001 XML',
+              style: {
+                flexGrow: 1,
+                fontSize: 9,
+                fontWeight: 'bold',
+                paddingTop: 4,
+                paddingBottom: 4,
+                borderRadius: 7,
+                backgroundColor: p.emeraldSoft,
+                color: p.emerald,
+              },
+              onClick: () => this.exportMonthlyPain001(),
+            }),
+            new xb.UIButton({
+              label: 'Full Pack',
+              ariaLabel: 'Download CSV, SEPA pain.001 XML, and printable HTML statement',
+              style: {
+                flexGrow: 1,
+                fontSize: 9,
+                fontWeight: 'bold',
+                paddingTop: 4,
+                paddingBottom: 4,
+                borderRadius: 7,
+                backgroundColor: p.indigoSoft,
+                color: p.indigo,
+              },
+              onClick: () => this.exportMonthlyFullPack(),
+            }),
+          ],
+        }),
+      ],
+    });
+  }
+
+  private getCurrentMonthSummary() {
+    return computeMonthlyStatementSummary(
+      this.selectedStatementMonth,
+      this.state.history,
+      this.state.standingOrderExecutions,
+      this.state.auditLog,
+      this.state.taxReservePct,
+      this.state.taxReserveEnabled,
+    );
+  }
+
+  private refreshStatementPackUI() {
+    if (!this.statementMonthText || !this.statementSummaryText) return;
+    const summary = this.getCurrentMonthSummary();
+    this.statementMonthText.text = summary.label;
+    this.statementSummaryText.text = `${summary.payoutCount} tx · ${formatEur(summary.grossEur)} · Fees ${formatEur(summary.feesEur)} · Tax ${formatEur(summary.taxReserveEstimatedEur)} · ${summary.pain001EligibleCount} SEPA`;
+  }
+
+  private shiftStatementMonth(direction: 1 | -1) {
+    const months = getAvailableStatementMonths(
+      this.state.history,
+      this.state.standingOrderExecutions,
+    );
+    const idx = months.indexOf(this.selectedStatementMonth);
+    const nextIdx = idx === -1 ? 0 : Math.min(months.length - 1, Math.max(0, idx + direction));
+    this.selectedStatementMonth = months[nextIdx] || toMonthKey(Date.now());
+    this.refreshStatementPackUI();
+    soundFx.playTick(620);
+  }
+
+  private buildRecipientLookupMap(): Map<string, {iban: string; bic: string}> {
+    const map = new Map<string, {iban: string; bic: string}>();
+    for (const d of this.state.destinations) {
+      if (d.type === 'iban') {
+        map.set(d.recipient.toLowerCase(), {
+          iban: d.address,
+          bic: d.bic || lookupBankByIban(d.address).bic,
+        });
+      }
+    }
+    for (const s of this.state.scheduledPayments) {
+      map.set(s.recipient.toLowerCase(), {iban: s.iban, bic: s.bic});
+    }
+    return map;
+  }
+
+  private exportMonthlyCsv() {
+    const summary = this.getCurrentMonthSummary();
+    const csv = buildMonthlyStatementCsv(
+      summary,
+      this.state.history,
+      this.state.standingOrderExecutions,
+      this.state.auditLog,
+    );
+    const filename = `neuralpay-statement-${summary.monthKey}.csv`;
+    downloadTextFile(filename, csv, 'text/csv;charset=utf-8');
+    soundFx.playTick(760);
+    this.setActionStatus(`Downloaded ${filename} (${summary.payoutCount} records).`, this.p.gold);
+  }
+
+  private exportMonthlyPain001() {
+    const {xml, txCount, ctrlSum} = buildBatchPain001Xml({
+      monthKey: this.selectedStatementMonth,
+      debtorName: 'NeuralPay XR Vault',
+      debtorIban: VAULT_DEBTOR_IBAN,
+      records: this.state.history,
+      fallbackBicByRecipient: this.buildRecipientLookupMap(),
+    });
+    const filename = `neuralpay-sepa-pain001-${this.selectedStatementMonth}.xml`;
+    downloadTextFile(filename, xml, 'application/xml;charset=utf-8');
+    soundFx.playTick(780);
+    this.setActionStatus(
+      `Downloaded ${filename} (${txCount} EUR SEPA tx · ${formatEur(ctrlSum)}).`,
+      this.p.emerald,
+    );
+  }
+
+  private exportMonthlyFullPack() {
+    const summary = this.getCurrentMonthSummary();
+    const csv = buildMonthlyStatementCsv(
+      summary,
+      this.state.history,
+      this.state.standingOrderExecutions,
+      this.state.auditLog,
+    );
+    const {xml, txCount} = buildBatchPain001Xml({
+      monthKey: summary.monthKey,
+      debtorName: 'NeuralPay XR Vault',
+      debtorIban: VAULT_DEBTOR_IBAN,
+      records: this.state.history,
+      fallbackBicByRecipient: this.buildRecipientLookupMap(),
+    });
+    const html = buildMonthlyStatementHtml(
+      summary,
+      this.state.history,
+      this.state.standingOrderExecutions,
+      this.state.auditLog,
+    );
+    downloadTextFile(`neuralpay-statement-${summary.monthKey}.csv`, csv, 'text/csv;charset=utf-8');
+    window.setTimeout(() => {
+      downloadTextFile(`neuralpay-sepa-pain001-${summary.monthKey}.xml`, xml, 'application/xml;charset=utf-8');
+    }, 220);
+    window.setTimeout(() => {
+      downloadTextFile(`neuralpay-reconciliation-${summary.monthKey}.html`, html, 'text/html;charset=utf-8');
+    }, 440);
+    soundFx.playSettlement();
+    this.setActionStatus(
+      `Exported full ${summary.label} pack: CSV + pain.001 XML (${txCount} SEPA) + HTML.`,
+      this.p.indigo,
+    );
+  }
+
+  private openEditOrderModal(item: ScheduledPayment) {
+    this.addScheduleOpen = false;
+    this.editingOrderId = item.id;
+    this.editOrderLabel = item.label;
+    this.editOrderRecipient = item.recipient;
+    this.editOrderIban = item.iban;
+    this.editOrderBic = item.bic;
+    this.editOrderAmount = String(item.amountEur);
+    this.editOrderFreq = item.frequency;
+    this.editOrderRail = item.rail ?? 'sepa_instant';
+    this.editOrderCurrency = item.currency ?? 'EUR';
+    this.editOrderDayOfMonth = item.dayOfMonth ?? 1;
+    this.editOrderRef = item.remittanceRef || '';
+    this.rebuildPayrollList();
+    soundFx.playTick(700);
+  }
+
+  private async saveEditedStandingOrder() {
+    if (!this.editingOrderId) return;
+    const target = this.state.scheduledPayments.find((s) => s.id === this.editingOrderId);
+    if (!target) {
+      this.editingOrderId = null;
+      this.rebuildPayrollList();
+      return;
+    }
+
+    const ibanCheck = validateIban(this.editOrderIban);
+    if (!ibanCheck.valid) {
+      soundFx.playError();
+      this.payrollStatusText.text = `Edit blocked: ${ibanCheck.message}`;
+      this.payrollStatusText.style.color = this.p.red;
+      return;
+    }
+    const bank = lookupBankByIban(ibanCheck.normalized);
+    const bicCandidate = this.editOrderBic.trim().toUpperCase() || bank.bic;
+    if (!validateBic(bicCandidate)) {
+      soundFx.playError();
+      this.payrollStatusText.text = 'Edit blocked: Invalid BIC/SWIFT code (ISO 9362).';
+      this.payrollStatusText.style.color = this.p.red;
+      return;
+    }
+    const amt = Number(this.editOrderAmount.replace(/[^0-9.]/g, ''));
+    if (!Number.isFinite(amt) || amt < 1 || amt > 100000) {
+      soundFx.playError();
+      this.payrollStatusText.text = 'Edit blocked: Amount must be €1–€100,000.';
+      this.payrollStatusText.style.color = this.p.red;
+      return;
+    }
+
+    const recipient = this.editOrderRecipient.trim() || target.recipient;
+    const gwCheck = await validateIbanWithGateway({
+      iban: ibanCheck.normalized,
+      bic: bicCandidate,
+      recipient,
+      currency: this.editOrderCurrency,
+    });
+    if (gwCheck.reachable && gwCheck.result && !gwCheck.result.valid) {
+      soundFx.playError();
+      this.payrollStatusText.text = gwCheck.result.error || 'Recipient rejected by gateway.';
+      this.payrollStatusText.style.color = this.p.red;
+      return;
+    }
+
+    const resolvedBic = gwCheck.reachable && gwCheck.result?.resolvedBic
+      ? gwCheck.result.resolvedBic
+      : bicCandidate;
+
+    target.label = (this.editOrderLabel.trim() || recipient).slice(0, 60);
+    target.recipient = recipient.slice(0, 100);
+    target.iban = ibanCheck.formatted;
+    target.bic = resolvedBic;
+    target.amountEur = Number(amt.toFixed(2));
+    target.frequency = this.editOrderFreq;
+    target.rail = this.editOrderCurrency !== 'EUR' ? 'swift' : this.editOrderRail;
+    target.currency = this.editOrderCurrency;
+    target.dayOfMonth = this.editOrderFreq === 'monthly' ? this.editOrderDayOfMonth : undefined;
+    target.remittanceRef = sanitizeReferenceText(this.editOrderRef || 'STANDING-ORDER', 35);
+    target.lastValidationStatus = 'verified';
+    target.lastValidationAt = Date.now();
+    target.lastValidationNote = `Updated & verified · ${bank.bankName}`;
+    // Clear blocked retry queue state once repaired
+    target.retryQueued = false;
+    target.retryCount = 0;
+    target.lastError = '';
+    target.nextRetryAt = 0;
+
+    this.editingOrderId = null;
+    saveState(this.state);
+    if (this.cloudUser) void upsertStandingOrderDoc(this.cloudUser, target);
+    void updateStandingOrderOnGateway(target.id, {
+      label: target.label,
+      recipient: target.recipient,
+      iban: ibanCheck.normalized,
+      bic: target.bic,
+      amount: target.amountEur,
+      currency: target.currency,
+      rail: target.rail,
+      dayOfMonth: target.dayOfMonth,
+      reference: target.remittanceRef,
+      enabled: target.enabled,
+    });
+    this.rebuildPayrollList();
+    soundFx.playTick(820);
+    this.payrollStatusText.text = `✓ Updated ${target.label} (${formatEur(target.amountEur)} · ${target.bic}).`;
+    this.payrollStatusText.style.color = this.p.emerald;
+  }
+
+  private async retryAllBlockedOrders() {
+    const queued = this.state.scheduledPayments.filter(
+      (s) => s.retryQueued || s.lastValidationStatus === 'failed',
+    );
+    if (queued.length === 0) {
+      soundFx.playTick(500);
+      this.payrollStatusText.text = 'Retry queue is empty.';
+      this.payrollStatusText.style.color = this.p.textMuted;
+      return;
+    }
+    for (const order of queued) {
+      await this.runDueSchedules(true, order.id);
+    }
+  }
+
+  private dismissRetryOrder(item: ScheduledPayment) {
+    item.retryQueued = false;
+    item.nextRetryAt = 0;
+    item.lastError = '';
+    saveState(this.state);
+    if (this.cloudUser) void upsertStandingOrderDoc(this.cloudUser, item);
+    this.rebuildPayrollList();
+    soundFx.playTick(500);
+  }
+
   private rebuildPayrollList() {
     const p = this.p;
     this.payrollEditorPanel.children.slice().forEach((c) => {
@@ -4528,6 +6756,245 @@ class NeuralPayScene extends xb.Script {
     this.payrollListPanel.children.slice().forEach((c) => {
       this.payrollListPanel.remove(c);
     });
+    if (this.payrollRetryQueuePanel) {
+      this.payrollRetryQueuePanel.children.slice().forEach((c) => {
+        this.payrollRetryQueuePanel.remove(c);
+      });
+    }
+    if (this.payrollExecHistoryPanel) {
+      this.payrollExecHistoryPanel.children.slice().forEach((c) => {
+        this.payrollExecHistoryPanel.remove(c);
+      });
+    }
+
+    if (this.editingOrderId) {
+      const makeField = (
+        label: string,
+        value: string,
+        onInput: (v: string) => void,
+        maxLength = 60,
+      ) =>
+        new xb.UIPanel({
+          style: {width: '100%', flexDirection: 'column', gap: 1},
+          children: [
+            new xb.UIText({text: label, style: {fontSize: 8, color: p.textMuted}}),
+            new xb.UITextInput({
+              ariaLabel: label,
+              value,
+              maxLength,
+              style: {
+                width: '100%',
+                height: 24,
+                fontSize: 10,
+                backgroundColor: p.panelInset,
+                color: p.textPrimary,
+                borderRadius: 6,
+                borderWidth: 1,
+                borderColor: p.panelBorder,
+              },
+              onInput,
+            }),
+          ],
+        });
+
+      const editFreqRow = new xb.UIPanel({
+        style: {width: '100%', flexDirection: 'row', gap: 4},
+        children: SCHEDULE_FREQS.map((freq) => {
+          const active = this.editOrderFreq === freq;
+          return new xb.UIButton({
+            label: FREQUENCY_LABELS[freq],
+            style: {
+              flexGrow: 1,
+              fontSize: 8,
+              fontWeight: 'bold',
+              paddingTop: 3,
+              paddingBottom: 3,
+              borderRadius: 6,
+              backgroundColor: active ? p.gold : p.panelInset,
+              color: active ? p.inverseText : p.textSecondary,
+            },
+            onClick: () => {
+              this.editOrderFreq = freq;
+              this.rebuildPayrollList();
+              soundFx.playTick(660);
+            },
+          });
+        }),
+      });
+
+      const editRailRow = new xb.UIPanel({
+        style: {width: '100%', flexDirection: 'row', gap: 4},
+        children: (
+          [
+            {id: 'sepa_instant', label: 'SEPA Inst.'},
+            {id: 'sepa_credit', label: 'SEPA Credit'},
+            {id: 'swift', label: 'SWIFT'},
+          ] as Array<{id: StandingOrderRail; label: string}>
+        ).map((opt) => {
+          const active = this.editOrderRail === opt.id;
+          return new xb.UIButton({
+            label: opt.label,
+            style: {
+              flexGrow: 1,
+              fontSize: 8,
+              fontWeight: 'bold',
+              paddingTop: 3,
+              paddingBottom: 3,
+              borderRadius: 6,
+              backgroundColor: active ? p.cyan : p.panelInset,
+              color: active ? p.inverseText : p.textSecondary,
+            },
+            onClick: () => {
+              this.editOrderRail = opt.id;
+              this.rebuildPayrollList();
+              soundFx.playTick(690);
+            },
+          });
+        }),
+      });
+
+      const editCcyRow = new xb.UIPanel({
+        style: {width: '100%', flexDirection: 'row', gap: 4},
+        children: PAYOUT_CURRENCIES.map((ccy) => {
+          const active = this.editOrderCurrency === ccy;
+          return new xb.UIButton({
+            label: ccy,
+            style: {
+              flexGrow: 1,
+              fontSize: 8,
+              fontWeight: 'bold',
+              paddingTop: 3,
+              paddingBottom: 3,
+              borderRadius: 6,
+              backgroundColor: active ? p.indigo : p.panelInset,
+              color: active ? '#ffffff' : p.textSecondary,
+            },
+            onClick: () => {
+              this.editOrderCurrency = ccy;
+              if (ccy !== 'EUR') this.editOrderRail = 'swift';
+              this.rebuildPayrollList();
+              soundFx.playTick(700);
+            },
+          });
+        }),
+      });
+
+      const editChildren: xb.UIElement[] = [
+        new xb.UIText({
+          text: 'EDIT STANDING ORDER',
+          style: {fontSize: 9, fontWeight: 'bold', color: p.cyan},
+        }),
+        makeField('Order Label', this.editOrderLabel, (v) => { this.editOrderLabel = v; }, 40),
+        makeField('Recipient Name', this.editOrderRecipient, (v) => { this.editOrderRecipient = v; }, 80),
+        makeField('IBAN', this.editOrderIban, (v) => { this.editOrderIban = v; }, 42),
+        new xb.UIPanel({
+          style: {width: '100%', flexDirection: 'row', gap: 5},
+          children: [
+            new xb.UIPanel({
+              style: {flexGrow: 1},
+              children: [makeField('BIC / SWIFT', this.editOrderBic, (v) => { this.editOrderBic = v.toUpperCase(); }, 11)],
+            }),
+            new xb.UIPanel({
+              style: {flexGrow: 1},
+              children: [makeField('Amount (EUR)', this.editOrderAmount, (v) => { this.editOrderAmount = v; }, 12)],
+            }),
+          ],
+        }),
+        makeField('Remittance Ref', this.editOrderRef, (v) => { this.editOrderRef = v; }, 35),
+        editFreqRow,
+        editRailRow,
+        editCcyRow,
+      ];
+
+      if (this.editOrderFreq === 'monthly') {
+        editChildren.push(
+          new xb.UIPanel({
+            style: {width: '100%', flexDirection: 'row', gap: 4, alignItems: 'center'},
+            children: [
+              new xb.UIText({text: 'Run day:', style: {fontSize: 8, color: p.textMuted}}),
+              ...[1, 15, 28].map((day) => {
+                const active = this.editOrderDayOfMonth === day;
+                return new xb.UIButton({
+                  label: `${day === 1 ? '1st' : day === 15 ? '15th' : '28th'}`,
+                  style: {
+                    flexGrow: 1,
+                    fontSize: 8,
+                    fontWeight: 'bold',
+                    paddingTop: 3,
+                    paddingBottom: 3,
+                    borderRadius: 6,
+                    backgroundColor: active ? p.indigo : p.panelInset,
+                    color: active ? '#ffffff' : p.textSecondary,
+                  },
+                  onClick: () => {
+                    this.editOrderDayOfMonth = day;
+                    this.rebuildPayrollList();
+                    soundFx.playTick(700);
+                  },
+                });
+              }),
+            ],
+          }),
+        );
+      }
+
+      editChildren.push(
+        new xb.UIPanel({
+          style: {width: '100%', flexDirection: 'row', gap: 5},
+          children: [
+            new xb.UIButton({
+              label: 'Save Changes',
+              style: {
+                flexGrow: 1,
+                fontSize: 9,
+                fontWeight: 'bold',
+                paddingTop: 5,
+                paddingBottom: 5,
+                borderRadius: 7,
+                backgroundColor: p.emerald,
+                color: '#ffffff',
+              },
+              onClick: () => {
+                void this.saveEditedStandingOrder();
+              },
+            }),
+            new xb.UIButton({
+              label: 'Cancel',
+              style: {
+                fontSize: 9,
+                paddingLeft: 9,
+                paddingRight: 9,
+                paddingTop: 5,
+                paddingBottom: 5,
+                borderRadius: 7,
+                backgroundColor: p.panelInset,
+                color: p.textMuted,
+              },
+              onClick: () => {
+                this.editingOrderId = null;
+                this.rebuildPayrollList();
+              },
+            }),
+          ],
+        }),
+      );
+
+      this.payrollEditorPanel.add(
+        new xb.UIPanel({
+          style: {
+            width: '100%',
+            flexDirection: 'column',
+            gap: 4,
+            padding: 8,
+            borderRadius: 9,
+            backgroundColor: p.panelBg,
+            borderWidth: 1,
+            borderColor: p.cyan,
+          },
+          children: editChildren,
+        }),
+      );
+    }
 
     if (this.addScheduleOpen) {
       const freqRow = new xb.UIPanel({
@@ -4555,6 +7022,125 @@ class NeuralPayScene extends xb.Script {
         }),
       });
 
+      const railOptions: Array<{id: StandingOrderRail; label: string}> = [
+        {id: 'sepa_instant', label: 'SEPA Inst.'},
+        {id: 'sepa_credit', label: 'SEPA Credit'},
+        {id: 'swift', label: 'SWIFT'},
+      ];
+      const railRow = new xb.UIPanel({
+        style: {width: '100%', flexDirection: 'row', gap: 4},
+        children: railOptions.map((opt) => {
+          const active = this.scheduleDraftRail === opt.id;
+          return new xb.UIButton({
+            label: opt.label,
+            style: {
+              flexGrow: 1,
+              fontSize: 8,
+              fontWeight: 'bold',
+              paddingTop: 3,
+              paddingBottom: 3,
+              borderRadius: 6,
+              backgroundColor: active ? p.cyan : p.panelInset,
+              color: active ? p.inverseText : p.textSecondary,
+            },
+            onClick: () => {
+              this.scheduleDraftRail = opt.id;
+              this.rebuildPayrollList();
+              soundFx.playTick(690);
+            },
+          });
+        }),
+      });
+
+      const editorChildren: xb.UIElement[] = [
+        new xb.UIText({
+          text: `NEW STANDING ORDER (${formatEur(this.amountEur)} · ${this.activePayoutCurrency})`,
+          style: {fontSize: 9, fontWeight: 'bold', color: p.gold},
+        }),
+        new xb.UIText({
+          text: `${this.recipientValue || 'Recipient'} → ${maskDestination(this.destinationValue, 'iban')}`,
+          style: {fontSize: 9, color: p.textSecondary},
+        }),
+        freqRow,
+        railRow,
+      ];
+
+      if (this.scheduleDraftFreq === 'monthly') {
+        editorChildren.push(
+          new xb.UIPanel({
+            style: {width: '100%', flexDirection: 'row', gap: 4, alignItems: 'center'},
+            children: [
+              new xb.UIText({
+                text: 'Run day:',
+                style: {fontSize: 9, color: p.textMuted},
+              }),
+              ...[1, 15, 28].map((day) => {
+                const active = this.scheduleDraftDayOfMonth === day;
+                return new xb.UIButton({
+                  label: `${day === 1 ? '1st' : day === 15 ? '15th' : '28th'}`,
+                  style: {
+                    flexGrow: 1,
+                    fontSize: 8,
+                    fontWeight: 'bold',
+                    paddingTop: 3,
+                    paddingBottom: 3,
+                    borderRadius: 6,
+                    backgroundColor: active ? p.indigo : p.panelInset,
+                    color: active ? '#ffffff' : p.textSecondary,
+                  },
+                  onClick: () => {
+                    this.scheduleDraftDayOfMonth = day;
+                    this.rebuildPayrollList();
+                    soundFx.playTick(700);
+                  },
+                });
+              }),
+            ],
+          }),
+        );
+      }
+
+      editorChildren.push(
+        new xb.UIPanel({
+          style: {width: '100%', flexDirection: 'row', gap: 5},
+          children: [
+            new xb.UIButton({
+              label: 'Save Standing Order',
+              style: {
+                flexGrow: 1,
+                fontSize: 10,
+                fontWeight: 'bold',
+                paddingTop: 5,
+                paddingBottom: 5,
+                borderRadius: 7,
+                backgroundColor: p.emerald,
+                color: '#ffffff',
+              },
+              onClick: () => {
+                void this.addScheduledPaymentFromCurrent();
+              },
+            }),
+            new xb.UIButton({
+              label: 'Cancel',
+              style: {
+                fontSize: 10,
+                paddingLeft: 9,
+                paddingRight: 9,
+                paddingTop: 5,
+                paddingBottom: 5,
+                borderRadius: 7,
+                backgroundColor: p.panelInset,
+                color: p.textMuted,
+              },
+              onClick: () => {
+                this.addScheduleOpen = false;
+                this.rebuildPayrollList();
+              },
+            }),
+          ],
+        }),
+      );
+
       this.payrollEditorPanel.add(
         new xb.UIPanel({
           style: {
@@ -4567,53 +7153,7 @@ class NeuralPayScene extends xb.Script {
             borderWidth: 1,
             borderColor: p.gold,
           },
-          children: [
-            new xb.UIText({
-              text: `NEW SCHEDULE FROM CURRENT PAYOUT (${formatEur(this.amountEur)})`,
-              style: {fontSize: 9, fontWeight: 'bold', color: p.gold},
-            }),
-            new xb.UIText({
-              text: `${this.recipientValue || 'Recipient'} → ${maskDestination(this.destinationValue, 'iban')}`,
-              style: {fontSize: 9, color: p.textSecondary},
-            }),
-            freqRow,
-            new xb.UIPanel({
-              style: {width: '100%', flexDirection: 'row', gap: 5},
-              children: [
-                new xb.UIButton({
-                  label: 'Save Schedule',
-                  style: {
-                    flexGrow: 1,
-                    fontSize: 10,
-                    fontWeight: 'bold',
-                    paddingTop: 5,
-                    paddingBottom: 5,
-                    borderRadius: 7,
-                    backgroundColor: p.emerald,
-                    color: '#ffffff',
-                  },
-                  onClick: () => this.addScheduledPaymentFromCurrent(),
-                }),
-                new xb.UIButton({
-                  label: 'Cancel',
-                  style: {
-                    fontSize: 10,
-                    paddingLeft: 9,
-                    paddingRight: 9,
-                    paddingTop: 5,
-                    paddingBottom: 5,
-                    borderRadius: 7,
-                    backgroundColor: p.panelInset,
-                    color: p.textMuted,
-                  },
-                  onClick: () => {
-                    this.addScheduleOpen = false;
-                    this.rebuildPayrollList();
-                  },
-                }),
-              ],
-            }),
-          ],
+          children: editorChildren,
         }),
       );
     }
@@ -4621,116 +7161,388 @@ class NeuralPayScene extends xb.Script {
     if (this.state.scheduledPayments.length === 0) {
       this.payrollListPanel.add(
         new xb.UIText({
-          text: 'No recurring IBAN schedules yet.',
+          text: 'No standing orders configured yet.',
           style: {fontSize: 10, color: p.textMuted, textAlign: 'center'},
         }),
       );
-      return;
+    } else {
+      const now = Date.now();
+      this.state.scheduledPayments.forEach((item) => {
+        const due = item.enabled && item.nextDueAt <= now;
+        const hrsLeft = Math.max(0, Math.round((item.nextDueAt - now) / (1000 * 60 * 60)));
+        const dueLabel = due
+          ? 'DUE NOW'
+          : hrsLeft >= 48
+            ? `in ${Math.round(hrsLeft / 24)}d`
+            : `in ${hrsLeft}h`;
+        const railTag =
+          item.rail === 'swift'
+            ? 'SWIFT'
+            : item.rail === 'sepa_credit'
+              ? 'SEPA'
+              : 'SEPA INST';
+        const dayTag =
+          item.frequency === 'monthly' && item.dayOfMonth ? ` · Day ${item.dayOfMonth}` : '';
+        const valOk = item.lastValidationStatus !== 'failed';
+        const valColor = valOk ? p.emerald : p.red;
+        const valBadge = valOk ? 'VERIFIED' : 'BLOCKED';
+        const runs = item.executionCount ?? 0;
+
+        const toggle = new xb.UIToggle({
+          ariaLabel: `Toggle standing order ${item.label}`,
+          checked: item.enabled,
+          style: {':checked': {backgroundColor: p.emerald, color: '#ffffff'}},
+          onChange: (checked) => {
+            item.enabled = checked;
+            saveState(this.state);
+            if (this.cloudUser) void upsertStandingOrderDoc(this.cloudUser, item);
+            void updateStandingOrderOnGateway(item.id, {enabled: checked});
+            this.rebuildPayrollList();
+            soundFx.playTick(checked ? 720 : 480);
+          },
+        });
+
+        this.payrollListPanel.add(
+          new xb.UIPanel({
+            style: {
+              width: '100%',
+              flexDirection: 'column',
+              gap: 3,
+              padding: 7,
+              borderRadius: 9,
+              backgroundColor: p.panelInset,
+              borderWidth: 1,
+              borderColor: !valOk ? p.red : due ? p.gold : p.panelBorder,
+            },
+            children: [
+              new xb.UIPanel({
+                style: {
+                  width: '100%',
+                  flexDirection: 'row',
+                  justifyContent: 'space-between',
+                  alignItems: 'center',
+                },
+                children: [
+                  new xb.UIText({
+                    text: `${item.label} · ${railTag}${dayTag}`,
+                    style: {fontSize: 9, fontWeight: 'bold', color: p.textPrimary},
+                  }),
+                  toggle,
+                ],
+              }),
+              new xb.UIText({
+                text: `${formatEur(item.amountEur)} (${item.currency || 'EUR'}) → ${maskDestination(item.iban, 'iban')} · ${dueLabel}`,
+                style: {fontSize: 9, color: due ? p.gold : p.textMuted},
+              }),
+              new xb.UIPanel({
+                style: {
+                  width: '100%',
+                  flexDirection: 'row',
+                  justifyContent: 'space-between',
+                  alignItems: 'center',
+                  gap: 4,
+                },
+                children: [
+                  new xb.UIText({
+                    text: `${valBadge} · ${FREQUENCY_LABELS[item.frequency]} · ×${runs}`,
+                    style: {fontSize: 8, fontWeight: 'bold', color: valColor},
+                  }),
+                  new xb.UIPanel({
+                    style: {flexDirection: 'row', gap: 4},
+                    children: [
+                      new xb.UIButton({
+                        label: 'Edit',
+                        ariaLabel: `Edit standing order ${item.label}`,
+                        style: {
+                          fontSize: 8,
+                          fontWeight: 'bold',
+                          paddingLeft: 6,
+                          paddingRight: 6,
+                          paddingTop: 2,
+                          paddingBottom: 2,
+                          borderRadius: 5,
+                          backgroundColor: p.goldSoft,
+                          color: p.gold,
+                        },
+                        onClick: () => {
+                          this.openEditOrderModal(item);
+                        },
+                      }),
+                      new xb.UIButton({
+                        label: 'Run',
+                        ariaLabel: `Validate and execute standing order ${item.label}`,
+                        style: {
+                          fontSize: 8,
+                          fontWeight: 'bold',
+                          paddingLeft: 6,
+                          paddingRight: 6,
+                          paddingTop: 2,
+                          paddingBottom: 2,
+                          borderRadius: 5,
+                          backgroundColor: p.cyanSoft,
+                          color: p.cyan,
+                        },
+                        onClick: () => {
+                          void this.runDueSchedules(true, item.id);
+                        },
+                      }),
+                      new xb.UIButton({
+                        label: '×',
+                        ariaLabel: `Delete schedule ${item.label}`,
+                        style: {
+                          fontSize: 9,
+                          paddingLeft: 5,
+                          paddingRight: 5,
+                          paddingTop: 1,
+                          paddingBottom: 1,
+                          borderRadius: 5,
+                          backgroundColor: p.panelBg,
+                          color: p.textMuted,
+                        },
+                        onClick: () => {
+                          this.state.scheduledPayments = this.state.scheduledPayments.filter(
+                            (s) => s.id !== item.id,
+                          );
+                          if (this.editingOrderId === item.id) this.editingOrderId = null;
+                          saveState(this.state);
+                          if (this.cloudUser) void deleteStandingOrderDoc(this.cloudUser, item.id);
+                          void deleteStandingOrderOnGateway(item.id);
+                          this.rebuildPayrollList();
+                          soundFx.playTick(480);
+                        },
+                      }),
+                    ],
+                  }),
+                ],
+              }),
+            ],
+          }),
+        );
+      });
     }
 
-    const now = Date.now();
-    this.state.scheduledPayments.forEach((item) => {
-      const due = item.enabled && item.nextDueAt <= now;
-      const hrsLeft = Math.max(0, Math.round((item.nextDueAt - now) / (1000 * 60 * 60)));
-      const dueLabel = due
-        ? 'DUE NOW'
-        : hrsLeft >= 48
-          ? `in ${Math.round(hrsLeft / 24)}d`
-          : `in ${hrsLeft}h`;
-
-      const toggle = new xb.UIToggle({
-        ariaLabel: `Toggle schedule ${item.label}`,
-        checked: item.enabled,
-        style: {':checked': {backgroundColor: p.emerald, color: '#ffffff'}},
-        onChange: (checked) => {
-          item.enabled = checked;
-          saveState(this.state);
-          this.rebuildPayrollList();
-          soundFx.playTick(checked ? 720 : 480);
-        },
-      });
-
-      this.payrollListPanel.add(
-        new xb.UIPanel({
-          style: {
-            width: '100%',
-            flexDirection: 'column',
-            gap: 3,
-            padding: 7,
-            borderRadius: 9,
-            backgroundColor: p.panelInset,
-            borderWidth: 1,
-            borderColor: due ? p.gold : p.panelBorder,
-          },
-          children: [
-            new xb.UIPanel({
-              style: {
-                width: '100%',
-                flexDirection: 'row',
-                justifyContent: 'space-between',
-                alignItems: 'center',
-              },
-              children: [
-                new xb.UIText({
-                  text: `${item.label} · ${FREQUENCY_LABELS[item.frequency]}`,
-                  style: {fontSize: 10, fontWeight: 'bold', color: p.textPrimary},
-                }),
-                toggle,
-              ],
-            }),
-            new xb.UIPanel({
-              style: {
-                width: '100%',
-                flexDirection: 'row',
-                justifyContent: 'space-between',
-                alignItems: 'center',
-              },
-              children: [
-                new xb.UIText({
-                  text: `${formatEur(item.amountEur)} → ${maskDestination(item.iban, 'iban')} · ${dueLabel}`,
-                  style: {fontSize: 9, color: due ? p.gold : p.textMuted},
-                }),
-                new xb.UIButton({
-                  label: '×',
-                  ariaLabel: `Delete schedule ${item.label}`,
-                  style: {
-                    fontSize: 10,
-                    paddingLeft: 5,
-                    paddingRight: 5,
-                    paddingTop: 1,
-                    paddingBottom: 1,
-                    borderRadius: 5,
-                    backgroundColor: p.panelBg,
-                    color: p.textMuted,
-                  },
-                  onClick: () => {
-                    this.state.scheduledPayments = this.state.scheduledPayments.filter(
-                      (s) => s.id !== item.id,
-                    );
-                    saveState(this.state);
-                    this.rebuildPayrollList();
-                    soundFx.playTick(480);
-                  },
-                }),
-              ],
-            }),
-          ],
-        }),
+    if (this.payrollRetryQueuePanel) {
+      const queued = this.state.scheduledPayments.filter(
+        (s) => s.retryQueued || s.lastValidationStatus === 'failed',
       );
-    });
+      if (queued.length === 0) {
+        this.payrollRetryQueuePanel.add(
+          new xb.UIText({
+            text: 'No blocked standing orders waiting for retry.',
+            style: {fontSize: 9, color: p.textMuted},
+          }),
+        );
+      } else {
+        const nowTs = Date.now();
+        queued.forEach((item) => {
+          const attempts = item.retryCount ?? 1;
+          const maxRetries = item.maxRetries ?? 3;
+          const minsLeft = item.nextRetryAt
+            ? Math.max(0, Math.ceil((item.nextRetryAt - nowTs) / 60000))
+            : 0;
+          const retryLabel = minsLeft > 0 ? `retry in ${minsLeft}m` : 'retry ready';
+          this.payrollRetryQueuePanel.add(
+            new xb.UIPanel({
+              style: {
+                width: '100%',
+                flexDirection: 'column',
+                gap: 3,
+                padding: 6,
+                borderRadius: 8,
+                backgroundColor: p.panelInset,
+                borderWidth: 1,
+                borderColor: p.amber,
+              },
+              children: [
+                new xb.UIPanel({
+                  style: {width: '100%', flexDirection: 'row', justifyContent: 'space-between'},
+                  children: [
+                    new xb.UIText({
+                      text: `${item.label} · ${attempts}/${maxRetries}`,
+                      style: {fontSize: 8, fontWeight: 'bold', color: p.amber},
+                    }),
+                    new xb.UIText({
+                      text: retryLabel,
+                      style: {fontSize: 8, color: p.textMuted},
+                    }),
+                  ],
+                }),
+                new xb.UIText({
+                  text: item.lastError || item.lastValidationNote || 'Recipient validation failed',
+                  style: {fontSize: 8, color: p.red},
+                }),
+                new xb.UIPanel({
+                  style: {width: '100%', flexDirection: 'row', gap: 4},
+                  children: [
+                    new xb.UIButton({
+                      label: 'Retry Now',
+                      style: {
+                        flexGrow: 1,
+                        fontSize: 8,
+                        fontWeight: 'bold',
+                        paddingTop: 2,
+                        paddingBottom: 2,
+                        borderRadius: 5,
+                        backgroundColor: p.amberSoft,
+                        color: p.amber,
+                      },
+                      onClick: () => {
+                        void this.runDueSchedules(true, item.id);
+                      },
+                    }),
+                    new xb.UIButton({
+                      label: 'Fix & Edit',
+                      style: {
+                        flexGrow: 1,
+                        fontSize: 8,
+                        fontWeight: 'bold',
+                        paddingTop: 2,
+                        paddingBottom: 2,
+                        borderRadius: 5,
+                        backgroundColor: p.cyanSoft,
+                        color: p.cyan,
+                      },
+                      onClick: () => {
+                        this.openEditOrderModal(item);
+                      },
+                    }),
+                    new xb.UIButton({
+                      label: 'Dismiss',
+                      style: {
+                        fontSize: 8,
+                        paddingLeft: 6,
+                        paddingRight: 6,
+                        paddingTop: 2,
+                        paddingBottom: 2,
+                        borderRadius: 5,
+                        backgroundColor: p.panelBg,
+                        color: p.textMuted,
+                      },
+                      onClick: () => {
+                        this.dismissRetryOrder(item);
+                      },
+                    }),
+                  ],
+                }),
+              ],
+            }),
+          );
+        });
+      }
+    }
+
+    if (this.payrollExecHistoryPanel) {
+      const execs = this.state.standingOrderExecutions;
+      if (execs.length === 0) {
+        this.payrollExecHistoryPanel.add(
+          new xb.UIText({
+            text: 'No standing order executions recorded yet.',
+            style: {fontSize: 9, color: p.textMuted},
+          }),
+        );
+      } else {
+        execs.slice(0, 4).forEach((ex) => {
+          const exColor =
+            ex.status === 'succeeded'
+              ? p.emerald
+              : ex.status === 'skipped'
+                ? p.amber
+                : p.red;
+          this.payrollExecHistoryPanel.add(
+            new xb.UIPanel({
+              style: {
+                width: '100%',
+                flexDirection: 'column',
+                gap: 1,
+                padding: 5,
+                borderRadius: 7,
+                backgroundColor: p.panelInset,
+                borderWidth: 1,
+                borderColor: exColor,
+              },
+              children: [
+                new xb.UIPanel({
+                  style: {width: '100%', flexDirection: 'row', justifyContent: 'space-between'},
+                  children: [
+                    new xb.UIText({
+                      text: `${ex.orderLabel} · ${ex.rail.toUpperCase()}`,
+                      style: {fontSize: 8, fontWeight: 'bold', color: p.textPrimary},
+                    }),
+                    new xb.UIText({
+                      text: ex.status.replace('_', ' ').toUpperCase(),
+                      style: {fontSize: 8, fontWeight: 'bold', color: exColor},
+                    }),
+                  ],
+                }),
+                new xb.UIText({
+                  text: `${formatEur(ex.amountEur)} · ${ex.validationNote} · ${formatTimeAgo(ex.executedAt)}`,
+                  style: {fontSize: 8, color: p.textMuted},
+                }),
+              ],
+            }),
+          );
+        });
+      }
+    }
   }
 
-  private addScheduledPaymentFromCurrent() {
+  private async addScheduledPaymentFromCurrent() {
     const ibanCheck = validateIban(this.destinationValue);
     if (!ibanCheck.valid) {
       soundFx.playError();
+      this.recordAuditEvent('FG-003', 'BLOCK', 'Standing Order Create', ibanCheck.message);
       this.payrollStatusText.text = 'Enter a valid IBAN in the center card first.';
       this.payrollStatusText.style.color = this.p.red;
       return;
     }
     const bank = lookupBankByIban(ibanCheck.normalized);
-    const bic = validateBic(this.bicOverride) ? this.bicOverride.toUpperCase() : bank.bic;
-    const recipient = this.recipientValue.trim() || 'Scheduled Payee';
+    let bic = validateBic(this.bicOverride) ? this.bicOverride.toUpperCase() : bank.bic;
+    let validationNote = `ISO 13616 / 9362 OK · ${bank.bankName}`;
+    const recipient = this.recipientValue.trim() || 'Standing Order Payee';
+    const currency = this.activePayoutCurrency;
+    const rail: StandingOrderRail =
+      currency !== 'EUR'
+        ? 'swift'
+        : !bank.sepaInstantReady && this.scheduleDraftRail === 'sepa_instant'
+          ? 'sepa_credit'
+          : this.scheduleDraftRail;
+
+    const gwCheck = await validateIbanWithGateway({
+      iban: ibanCheck.normalized,
+      bic,
+      recipient,
+      currency,
+    });
+    if (gwCheck.reachable && gwCheck.result && !gwCheck.result.valid) {
+      soundFx.playError();
+      this.recordAuditEvent(
+        'FG-003',
+        'BLOCK',
+        'Standing Order Create',
+        gwCheck.result.error || 'Gateway rejected standing order recipient',
+      );
+      this.payrollStatusText.text = gwCheck.result.error || 'Recipient rejected by gateway.';
+      this.payrollStatusText.style.color = this.p.red;
+      return;
+    }
+    if (gwCheck.reachable && gwCheck.result?.resolvedBic) {
+      bic = gwCheck.result.resolvedBic;
+      validationNote = `Server-verified · ${gwCheck.result.bankName || bank.bankName}`;
+    }
+
+    // Register with backend API if running (non-blocking fallback to local state)
+    void createStandingOrderOnGateway({
+      label: recipient.slice(0, 22),
+      recipient,
+      iban: ibanCheck.normalized,
+      bic,
+      amount: Number(this.amountEur.toFixed(2)),
+      currency,
+      rail,
+      dayOfMonth: this.scheduleDraftDayOfMonth,
+      reference: sanitizeReferenceText(this.remittanceValue || 'STANDING-ORDER', 35),
+    });
+
     const sched: ScheduledPayment = {
       id: `sched-${Date.now()}`,
       label: recipient.slice(0, 18),
@@ -4739,38 +7551,172 @@ class NeuralPayScene extends xb.Script {
       bic,
       amountEur: Number(this.amountEur.toFixed(2)),
       frequency: this.scheduleDraftFreq,
+      rail,
+      currency,
+      dayOfMonth: this.scheduleDraftFreq === 'monthly' ? this.scheduleDraftDayOfMonth : undefined,
       remittanceRef: sanitizeReferenceText(this.remittanceValue || 'PAYROLL', 35),
-      nextDueAt: Date.now() - 1000, // Ready for testing immediately
+      nextDueAt: Date.now() - 1000, // Ready to test immediately
       enabled: true,
+      lastValidationStatus: 'verified',
+      lastValidationAt: Date.now(),
+      lastValidationNote: validationNote,
+      executionCount: 0,
+      retryCount: 0,
+      maxRetries: 3,
+      retryQueued: false,
     };
-    this.state.scheduledPayments = [sched, ...this.state.scheduledPayments].slice(0, 6);
+    this.state.scheduledPayments = [sched, ...this.state.scheduledPayments].slice(0, 8);
     this.addScheduleOpen = false;
     saveState(this.state);
+    if (this.cloudUser) void upsertStandingOrderDoc(this.cloudUser, sched);
     this.rebuildPayrollList();
     soundFx.playTick(760);
-    this.payrollStatusText.text = `Added ${FREQUENCY_LABELS[sched.frequency]} schedule: ${sched.label}.`;
+    this.payrollStatusText.text = `Added ${FREQUENCY_LABELS[sched.frequency]} ${rail.toUpperCase()} order: ${sched.label}.`;
     this.payrollStatusText.style.color = this.p.emerald;
   }
 
-  private runDueSchedules(announce: boolean) {
+  private async runDueSchedules(announce: boolean, onlyOrderId?: string) {
+    if (this.standingOrdersRunning) return;
     if (this.pinLocked && this.state.pinHash && this.state.pinSalt) {
       if (announce) this.ensureUnlocked();
       return;
     }
-    const now = Date.now();
-    let count = 0;
-    let totalEur = 0;
-    let lastRecord: TransferRecord | null = null;
+    this.standingOrdersRunning = true;
+    try {
+      const now = Date.now();
+      let count = 0;
+      let failedCount = 0;
+      let skippedCount = 0;
+      let totalEur = 0;
+      let lastRecord: TransferRecord | null = null;
 
     for (const sched of this.state.scheduledPayments) {
-      if (!sched.enabled || sched.nextDueAt > now) continue;
-      if (sched.amountEur > this.state.balances.EUR) continue;
-      if (!this.checkDailyCap(sched.amountEur, announce)) continue;
+      if (onlyOrderId) {
+        if (sched.id !== onlyOrderId) continue;
+      } else {
+        const retryDue = Boolean(
+          sched.retryQueued &&
+            typeof sched.nextRetryAt === 'number' &&
+            sched.nextRetryAt <= now &&
+            (sched.retryCount ?? 0) < (sched.maxRetries ?? 3),
+        );
+        const scheduleDue = sched.enabled && sched.nextDueAt <= now;
+        if (!scheduleDue && !retryDue) continue;
+      }
 
-      const feeEur = Math.min(0.15, Number((sched.amountEur * 0.0005).toFixed(2)));
-      const netEur = Number(Math.max(0, sched.amountEur - feeEur).toFixed(2));
       const cleanIban = sched.iban.replace(/\s+/g, '');
       const bank = lookupBankByIban(cleanIban);
+      const rail: StandingOrderRail =
+        sched.rail ?? (sched.currency && sched.currency !== 'EUR' ? 'swift' : 'sepa_instant');
+      const currency: FiatCurrency = sched.currency ?? 'EUR';
+      const masked = maskDestination(cleanIban, 'iban');
+
+      // Automated recipient re-validation (local ISO 13616/9362 + server gateway when reachable)
+      const localIbanCheck = validateIban(cleanIban);
+      let resolvedBic = (sched.bic || bank.bic).trim().toUpperCase();
+      let validationError: string | null = !localIbanCheck.valid
+        ? localIbanCheck.message
+        : !validateBic(resolvedBic)
+          ? 'Invalid BIC/SWIFT code (ISO 9362)'
+          : null;
+
+      if (!validationError) {
+        const gwVal = await validateIbanWithGateway({
+          iban: cleanIban,
+          bic: resolvedBic,
+          recipient: sched.recipient,
+          currency,
+        });
+        if (gwVal.reachable && gwVal.result && !gwVal.result.valid) {
+          validationError = gwVal.result.error || 'Recipient rejected by gateway';
+        } else if (gwVal.reachable && gwVal.result?.resolvedBic) {
+          resolvedBic = gwVal.result.resolvedBic;
+        }
+      }
+
+      if (validationError) {
+        const nextAttempts = (sched.retryCount ?? 0) + 1;
+        const maxRetries = sched.maxRetries ?? 3;
+        const backoffMs =
+          nextAttempts === 1 ? 2 * 60_000 : nextAttempts === 2 ? 10 * 60_000 : 30 * 60_000;
+        sched.lastValidationStatus = 'failed';
+        sched.lastValidationAt = now;
+        sched.lastValidationNote = validationError;
+        sched.retryCount = nextAttempts;
+        sched.maxRetries = maxRetries;
+        sched.lastError = validationError;
+        sched.retryQueued = nextAttempts < maxRetries;
+        sched.nextRetryAt = nextAttempts < maxRetries ? now + backoffMs : 0;
+        const failExec: StandingOrderExecution = {
+          id: `sox-${now}-${Math.floor(Math.random() * 1000)}`,
+          orderId: sched.id,
+          orderLabel: sched.label,
+          executedAt: now,
+          rail,
+          recipient: sched.recipient,
+          destinationMasked: masked,
+          amountEur: sched.amountEur,
+          currency,
+          bic: resolvedBic,
+          status: 'validation_failed',
+          validationNote: `${validationError} (${nextAttempts}/${maxRetries})`,
+        };
+        this.state.standingOrderExecutions = [
+          failExec,
+          ...this.state.standingOrderExecutions,
+        ].slice(0, 100);
+        if (this.cloudUser) {
+          void recordStandingOrderExecutionDoc(this.cloudUser, sched, failExec);
+        }
+        this.recordAuditEvent('FG-003', 'BLOCK', `Standing Order (${sched.label})`, validationError, masked);
+        failedCount++;
+        continue;
+      }
+
+      sched.lastValidationStatus = 'verified';
+      sched.lastValidationAt = now;
+      sched.lastValidationNote = 'Recipient auto-verified';
+      sched.bic = resolvedBic;
+      sched.retryQueued = false;
+      sched.retryCount = 0;
+      sched.lastError = '';
+      sched.nextRetryAt = 0;
+
+      if (sched.amountEur > this.state.balances.EUR || !this.checkDailyCap(sched.amountEur, announce)) {
+        const reason =
+          sched.amountEur > this.state.balances.EUR
+            ? 'Insufficient EUR balance'
+            : 'Daily transfer cap reached';
+        const skippedExec: StandingOrderExecution = {
+          id: `sox-${now}-${Math.floor(Math.random() * 1000)}`,
+          orderId: sched.id,
+          orderLabel: sched.label,
+          executedAt: now,
+          rail,
+          recipient: sched.recipient,
+          destinationMasked: masked,
+          amountEur: sched.amountEur,
+          currency,
+          bic: resolvedBic,
+          status: 'skipped',
+          validationNote: reason,
+        };
+        this.state.standingOrderExecutions = [
+          skippedExec,
+          ...this.state.standingOrderExecutions,
+        ].slice(0, 100);
+        skippedCount++;
+        continue;
+      }
+
+      const feeEur =
+        rail === 'swift'
+          ? Number(Math.min(4.5, Math.max(0.5, sched.amountEur * 0.0018)).toFixed(2))
+          : rail === 'sepa_instant'
+            ? Number(Math.min(0.25, Math.max(0.05, sched.amountEur * 0.001)).toFixed(2))
+            : Math.min(0.15, Number((sched.amountEur * 0.0005).toFixed(2)));
+      const netEur = Number(Math.max(0, sched.amountEur - feeEur).toFixed(2));
+      const refCode = makeRefCode();
 
       this.state.balances.EUR = Math.max(
         0,
@@ -4779,10 +7725,10 @@ class NeuralPayScene extends xb.Script {
       const rec: TransferRecord = {
         id: `tx-sched-${now}-${count}`,
         timestamp: now,
-        railId: 'sepa_instant',
-        railLabel: 'SCHEDULED IBAN',
+        railId: rail === 'swift' ? 'swift_lowfee' : 'sepa_instant',
+        railLabel: rail === 'swift' ? 'STANDING SWIFT' : 'STANDING SEPA',
         recipient: sched.recipient,
-        destinationMasked: maskDestination(cleanIban, 'iban'),
+        destinationMasked: masked,
         amountEur: sched.amountEur,
         sourceAmount: sched.amountEur,
         sourceAsset: 'EUR',
@@ -4790,38 +7736,91 @@ class NeuralPayScene extends xb.Script {
         netEur,
         liveMode: this.state.liveMode,
         status: 'Scheduled',
-        refCode: makeRefCode(),
-        feeTierLabel: 'ECONOMY',
-        bic: sched.bic || bank.bic,
+        targetCurrency: currency,
+        refCode,
+        feeTierLabel: rail === 'swift' ? 'SWIFT' : rail === 'sepa_credit' ? 'ECONOMY' : 'INSTANT',
+        bic: resolvedBic,
         bankName: bank.bankName,
         remittanceRef: sched.remittanceRef,
+        gatewayRail: rail,
       };
       sched.lastRunAt = now;
-      sched.nextDueAt = advanceScheduleTimestamp(now, sched.frequency);
+      sched.executionCount = (sched.executionCount ?? 0) + 1;
+      sched.nextDueAt = advanceScheduleTimestamp(now, sched.frequency, sched.dayOfMonth);
       this.state.history.unshift(rec);
+
+      const okExec: StandingOrderExecution = {
+        id: `sox-${now}-${count}-${Math.floor(Math.random() * 1000)}`,
+        orderId: sched.id,
+        orderLabel: sched.label,
+        executedAt: now,
+        rail,
+        recipient: sched.recipient,
+        destinationMasked: masked,
+        amountEur: sched.amountEur,
+        currency,
+        bic: resolvedBic,
+        status: 'succeeded',
+        validationNote: 'Recipient verified & dispatched',
+        refCode,
+      };
+      this.state.standingOrderExecutions = [
+        okExec,
+        ...this.state.standingOrderExecutions,
+      ].slice(0, 100);
+      if (this.cloudUser) {
+        void upsertPayoutDoc(this.cloudUser, rec);
+        void recordStandingOrderExecutionDoc(this.cloudUser, sched, okExec);
+      }
+
+      void this.dispatchIbanToGateway(rec, {
+        iban: cleanIban,
+        bic: resolvedBic,
+        recipient: sched.recipient,
+        amount: sched.amountEur,
+        currency,
+        rail,
+        reference: sched.remittanceRef || refCode,
+        idempotencyKey: `${sched.id}_${refCode}`,
+      });
+
       lastRecord = rec;
       count++;
       totalEur += netEur;
     }
 
-    if (count > 0) {
-      this.state.history = this.state.history.slice(0, 40);
-      saveState(this.state);
-      this.refreshBalances();
-      this.refreshSecurityUI();
-      this.rebuildPayrollList();
-      this.rebuildLedger();
-      this.vault.triggerSettlementBurst(this.p.gold);
-      soundFx.playSettlement();
-      if (lastRecord) this.showFloatingReceipt(lastRecord);
-      const msg = `✓ Payroll run: ${count} due payout${count > 1 ? 's' : ''} (${formatEur(totalEur)} net).`;
-      this.payrollStatusText.text = msg;
-      this.payrollStatusText.style.color = this.p.emerald;
-      this.setActionStatus(msg, this.p.emerald);
-    } else if (announce) {
-      soundFx.playTick(500);
-      this.payrollStatusText.text = 'No enabled schedules are currently due.';
-      this.payrollStatusText.style.color = this.p.amber;
+      if (count > 0 || failedCount > 0 || skippedCount > 0) {
+        this.state.history = this.state.history.slice(0, 40);
+        saveState(this.state);
+        this.refreshBalances();
+        this.refreshSecurityUI();
+        this.rebuildPayrollList();
+        this.refreshStatementPackUI();
+        this.rebuildLedger();
+        if (count > 0) {
+          this.vault.triggerSettlementBurst(this.p.gold);
+          soundFx.playSettlement();
+          if (lastRecord) this.showFloatingReceipt(lastRecord);
+          const msg = `✓ Standing order run: ${count} executed (${formatEur(totalEur)} net)${failedCount > 0 ? ` · ${failedCount} blocked` : ''}${skippedCount > 0 ? ` · ${skippedCount} skipped` : ''}.`;
+          this.payrollStatusText.text = msg;
+          this.payrollStatusText.style.color = failedCount > 0 ? this.p.amber : this.p.emerald;
+          this.setActionStatus(msg, failedCount > 0 ? this.p.amber : this.p.emerald);
+        } else if (failedCount > 0) {
+          soundFx.playError();
+          this.payrollStatusText.text = `${failedCount} standing order(s) blocked by recipient validation.`;
+          this.payrollStatusText.style.color = this.p.red;
+        } else if (announce) {
+          soundFx.playTick(500);
+          this.payrollStatusText.text = `${skippedCount} standing order(s) skipped (balance or cap limit).`;
+          this.payrollStatusText.style.color = this.p.amber;
+        }
+      } else if (announce) {
+        soundFx.playTick(500);
+        this.payrollStatusText.text = 'No enabled standing orders are currently due.';
+        this.payrollStatusText.style.color = this.p.amber;
+      }
+    } finally {
+      this.standingOrdersRunning = false;
     }
   }
 
@@ -4965,17 +7964,22 @@ class NeuralPayScene extends xb.Script {
 
   private syncRailUI(autoSwapDestination: boolean) {
     const rail = getRail(this.activeRailId);
-    this.railDropdown.value = rail.id;
+    const validDropdownRail =
+      rail.id === 'crypto_swap' || rail.id === 'rebalance' ? 'sepa_instant' : rail.id;
+    this.railDropdown.value = validDropdownRail;
     const isIban = rail.destinationType === 'iban';
+    const isStripe = rail.destinationType === 'stripe';
 
     this.feeTierDropdown.visible = isIban;
     this.ibanDetailsPanel.visible = isIban;
-    this.networkDropdown.visible = !isIban;
+    this.networkDropdown.visible = !isIban && !isStripe;
 
-    const accent = isIban
+    const accent = isIban || isStripe
       ? rail.accentColor
       : getCryptoNetwork(this.activeNetworkId).accentColor;
     this.vault.setRailVisual(rail.beaconIndex, accent, this.state.liveMode);
+    this.spatialStage?.setAccent(accent);
+    this.syncSpatialPanelsTelemetry();
 
     if (isIban) {
       this.destLabelText.text = 'Beneficiary IBAN (ISO 13616)';
@@ -4983,7 +7987,9 @@ class NeuralPayScene extends xb.Script {
       if (
         autoSwapDestination &&
         (this.destinationValue.startsWith('0x') ||
-          this.destinationValue.startsWith('bc1'))
+          this.destinationValue.startsWith('bc1') ||
+          this.destinationValue.includes('@') ||
+          this.destinationValue.startsWith('acct_'))
       ) {
         const savedIban = this.state.destinations.find((d) => d.type === 'iban');
         if (savedIban) {
@@ -4996,6 +8002,21 @@ class NeuralPayScene extends xb.Script {
       this.sendButton.label = this.state.liveMode
         ? this.t.authorizeLiveIban
         : this.t.sendToIban;
+    } else if (isStripe) {
+      this.destLabelText.text = 'Stripe Connect Destination (email or acct_...)';
+      this.destInput.placeholder = DEFAULT_STRIPE_EMAIL;
+      if (
+        autoSwapDestination &&
+        !this.destinationValue.includes('@') &&
+        !this.destinationValue.startsWith('acct_')
+      ) {
+        const target = this.state.stripeAccountId || this.state.stripeEmail || DEFAULT_STRIPE_EMAIL;
+        this.destinationValue = target;
+        this.recipientValue = this.state.stripeEmail || DEFAULT_STRIPE_EMAIL;
+        this.destInput.value = target;
+        this.recipientInput.value = this.recipientValue;
+      }
+      this.sendButton.label = 'Send via Stripe Connect';
     } else {
       this.destLabelText.text = 'Linked Crypto Wallet (EVM / BTC)';
       this.destInput.placeholder = '0x71C7… or bc1q…';
@@ -5040,6 +8061,16 @@ class NeuralPayScene extends xb.Script {
         this.bankNameText.text = 'Awaiting valid IBAN for BIC lookup…';
         this.bankNameText.style.color = p.textMuted;
       }
+    } else if (rail.destinationType === 'stripe') {
+      const check = validateStripeDestination(this.destinationValue);
+      this.validation = {
+        valid: check.valid,
+        formatted: check.normalized,
+        normalized: check.normalized,
+        countryCode: 'STRIPE',
+        countryName: 'Stripe Connect v2',
+        message: check.message,
+      };
     } else {
       this.validation = validateCryptoWallet(this.destinationValue);
       if (
@@ -5067,6 +8098,346 @@ class NeuralPayScene extends xb.Script {
       : this.destinationValue.trim()
         ? p.amber
         : p.textMuted;
+  }
+
+  private refreshStripeUI() {
+    if (!this.stripeAccountText || !this.stripeStatusText || !this.stripeActionBtn) return;
+    const email = this.state.stripeEmail || DEFAULT_STRIPE_EMAIL;
+    this.stripeAccountText.text = this.state.stripeAccountId
+      ? `${email} · ${this.state.stripeAccountId}`
+      : email;
+    this.stripeActionBtn.label = this.state.stripeAccountId ? 'Sync' : 'Create v2';
+
+    if (this.stripeAccountInfo) {
+      const card = this.stripeAccountInfo.cardPaymentsActive ? 'Active' : 'Pending onboarding';
+      const due = this.stripeAccountInfo.requirementsStatus || 'pending';
+      this.stripeStatusText.text = `Card: ${card} · Req: ${due}`;
+      this.stripeStatusText.style.color = this.stripeAccountInfo.cardPaymentsActive
+        ? this.p.emerald
+        : this.p.gold;
+    } else if (this.stripeBackendConfigured) {
+      this.stripeStatusText.text = 'Server ready · Click Create v2 to register connected account.';
+      this.stripeStatusText.style.color = this.p.emerald;
+    } else if (this.stripeBackendReachable) {
+      this.stripeStatusText.text = 'Set STRIPE_SECRET_KEY in .env · Local destination ready.';
+      this.stripeStatusText.style.color = this.p.amber;
+    } else {
+      this.stripeStatusText.text = 'Pre-configured destination · Run `node server.ts` for live Stripe.';
+      this.stripeStatusText.style.color = this.p.textSecondary;
+    }
+  }
+
+  private async refreshStripeBackendStatus() {
+    const status = await fetchStripeBackendStatus();
+    this.stripeBackendReachable = status.reachable;
+    this.stripeBackendConfigured = status.configured;
+    if (status.defaultEmail && !this.state.stripeEmail) {
+      this.state.stripeEmail = status.defaultEmail;
+    }
+    this.refreshStripeUI();
+    if (status.configured && this.state.stripeAccountId) {
+      const res = await retrieveStripeConnectedAccount(this.state.stripeAccountId);
+      if (res.ok && res.account) {
+        this.stripeAccountInfo = res.account;
+        this.refreshStripeUI();
+        await this.refreshStripeProducts(false);
+      } else {
+        this.stripeAccountInfo = null;
+        this.refreshStripeUI();
+        if (res.error) {
+          this.setActionStatus(res.error, this.p.amber);
+        }
+      }
+    }
+  }
+
+  private rebuildStripeProductsList() {
+    if (!this.stripeProductsListPanel) return;
+    const p = this.p;
+    const stripeColor = '#635bff';
+    this.stripeProductsListPanel.children.slice().forEach((c) => {
+      this.stripeProductsListPanel.remove(c);
+    });
+    if (this.stripeProducts.length === 0) {
+      this.stripeProductsListPanel.add(
+        new xb.UIText({
+          text: 'No storefront products yet. Click + Product to add one.',
+          style: {fontSize: 9, color: p.textMuted},
+        }),
+      );
+      return;
+    }
+    this.stripeProducts.slice(0, 4).forEach((prod) => {
+      const priceStr = `$${(prod.unitAmount / 100).toFixed(2)}`;
+      const tag = prod.isPreview ? ' (preview)' : '';
+      this.stripeProductsListPanel.add(
+        new xb.UIPanel({
+          style: {
+            width: '100%',
+            flexDirection: 'row',
+            justifyContent: 'space-between',
+            alignItems: 'center',
+            gap: 4,
+            padding: 5,
+            borderRadius: 7,
+            backgroundColor: p.panelInset,
+            borderWidth: 1,
+            borderColor: prod.isPreview ? p.amber : p.panelBorder,
+          },
+          children: [
+            new xb.UIPanel({
+              style: {flexDirection: 'column', gap: 1, flexGrow: 1},
+              children: [
+                new xb.UIText({
+                  text: `${prod.name}${tag}`,
+                  style: {fontSize: 9, fontWeight: 'bold', color: p.textPrimary},
+                }),
+                new xb.UIText({
+                  text: `${priceStr} ${prod.currency.toUpperCase()}`,
+                  style: {fontSize: 8, color: prod.isPreview ? p.amber : p.emerald},
+                }),
+              ],
+            }),
+            new xb.UIButton({
+              label: 'Checkout',
+              style: {
+                fontSize: 8,
+                fontWeight: 'bold',
+                paddingLeft: 7,
+                paddingRight: 7,
+                paddingTop: 3,
+                paddingBottom: 3,
+                borderRadius: 6,
+                backgroundColor: stripeColor,
+                color: '#ffffff',
+              },
+              onClick: () => {
+                void this.handleStripeCheckout(prod);
+              },
+            }),
+          ],
+        }),
+      );
+    });
+  }
+
+  private async refreshStripeProducts(announce: boolean) {
+    if (!this.state.stripeAccountId || !this.stripeBackendConfigured) {
+      this.rebuildStripeProductsList();
+      if (announce) {
+        this.setActionStatus(
+          'Live product sync requires server.ts with STRIPE_SECRET_KEY & an acct_... ID.',
+          this.p.amber,
+        );
+      }
+      return;
+    }
+    const res = await listStripeProducts(this.state.stripeAccountId);
+    if (res.ok && res.products) {
+      this.stripeProducts = res.products;
+      this.rebuildStripeProductsList();
+      if (announce) {
+        soundFx.playTick(720);
+        this.setActionStatus(`Loaded ${res.products.length} Stripe Connect product(s).`, '#635bff');
+      }
+    } else if (announce) {
+      soundFx.playError();
+      this.setActionStatus(res.error || 'Could not load Stripe products.', this.p.amber);
+    }
+  }
+
+  private async handleCreateStripeProduct() {
+    const name = this.stripeProdNameValue.trim();
+    const price = Number(this.stripeProdPriceValue.trim());
+    if (name.length < 2 || name.length > 60) {
+      soundFx.playError();
+      this.recordAuditEvent('FG-005', 'BLOCK', 'Stripe Product', 'Product name must be 2–60 characters');
+      this.setActionStatus('Enter a product name (2–60 chars).', this.p.red);
+      return;
+    }
+    if (!Number.isFinite(price) || price < 2 || price > 100000) {
+      soundFx.playError();
+      this.recordAuditEvent('FG-005', 'BLOCK', 'Stripe Product', 'Product price must be between $2 and $100,000');
+      this.setActionStatus('Product price must be between $2 and $100,000.', this.p.red);
+      return;
+    }
+
+    if (this.state.stripeAccountId && this.stripeBackendConfigured) {
+      const res = await createStripeProduct(this.state.stripeAccountId, {name, price});
+      if (res.ok && res.product) {
+        this.stripeProducts = [res.product, ...this.stripeProducts].slice(0, 12);
+        this.stripeProdNameValue = '';
+        this.stripeProdNameInput.value = '';
+        this.stripeAddProductOpen = false;
+        this.stripeProdFormPanel.visible = false;
+        this.stripeProdToggleBtn.label = '+ Product';
+        this.rebuildStripeProductsList();
+        soundFx.playSettlement();
+        this.setActionStatus(`✓ Created live Stripe product: ${res.product.name} ($${price.toFixed(2)}).`, '#635bff');
+      } else {
+        soundFx.playError();
+        this.setActionStatus(res.error || 'Could not create Stripe product.', this.p.amber);
+      }
+      return;
+    }
+
+    // Local staged preview when STRIPE_SECRET_KEY isn't configured yet (never fakes live charges).
+    const staged: StripeProduct = {
+      id: `preview_prod_${Date.now()}`,
+      name,
+      description: 'Local sandbox preview (set STRIPE_SECRET_KEY for live Checkout)',
+      unitAmount: Math.round(price * 100),
+      currency: 'usd',
+      isPreview: true,
+    };
+    this.stripeProducts = [staged, ...this.stripeProducts].slice(0, 12);
+    this.stripeProdNameValue = '';
+    this.stripeProdNameInput.value = '';
+    this.stripeAddProductOpen = false;
+    this.stripeProdFormPanel.visible = false;
+    this.stripeProdToggleBtn.label = '+ Product';
+    this.rebuildStripeProductsList();
+    soundFx.playTick(740);
+    this.setActionStatus(`Staged preview product "${name}" ($${price.toFixed(2)}). Add STRIPE_SECRET_KEY for live charges.`, this.p.amber);
+  }
+
+  private async handleStripeCheckout(prod: StripeProduct) {
+    if (prod.isPreview || !this.state.stripeAccountId || !this.stripeBackendConfigured) {
+      soundFx.playError();
+      this.setActionStatus(
+        'Live Checkout requires server.ts with STRIPE_SECRET_KEY and a created acct_... ID.',
+        this.p.amber,
+      );
+      return;
+    }
+    const res = await createStripeCheckout(this.state.stripeAccountId, prod.id);
+    if (!res.ok || !res.client_secret) {
+      soundFx.playError();
+      this.setActionStatus(res.error || 'Could not create Stripe Checkout session.', this.p.amber);
+      return;
+    }
+    const mounted = await mountEmbeddedCheckoutForm(res.client_secret, {
+      stripeAccountId: this.state.stripeAccountId,
+      title: prod.name,
+    });
+    if (!mounted.ok) {
+      soundFx.playError();
+      this.setActionStatus(mounted.error || 'Could not open embedded Checkout form.', this.p.amber);
+      return;
+    }
+    soundFx.playSettlement();
+    this.setActionStatus(`Embedded Checkout ready for "${prod.name}".`, '#635bff');
+  }
+
+  private loadStripeDestinationForPayout() {
+    const target = this.state.stripeAccountId || this.state.stripeEmail || DEFAULT_STRIPE_EMAIL;
+    this.activeRailId = 'stripe_connect';
+    this.destinationValue = target;
+    this.recipientValue = this.state.stripeEmail || DEFAULT_STRIPE_EMAIL;
+    this.destInput.value = target;
+    this.recipientInput.value = this.recipientValue;
+    this.cancelPendingAuth();
+    soundFx.playTick(740);
+    this.syncRailUI(false);
+    this.refreshValidation();
+    this.refreshQuote();
+    this.setActionStatus(`Loaded Stripe Connect destination: ${target}`, '#635bff');
+  }
+
+  private async handleCreateOrSyncStripeAccount() {
+    this.stripeActionBtn.disabled = true;
+    const email = this.state.stripeEmail || DEFAULT_STRIPE_EMAIL;
+    if (this.state.stripeAccountId) {
+      const res = await retrieveStripeConnectedAccount(this.state.stripeAccountId);
+      this.stripeActionBtn.disabled = false;
+      if (res.ok && res.account) {
+        this.stripeAccountInfo = res.account;
+        soundFx.playTick(760);
+        this.setActionStatus(
+          `Synced Stripe account ${res.account.id} (${res.account.cardPaymentsActive ? 'active' : 'onboarding due'}).`,
+          this.p.emerald,
+        );
+      } else {
+        soundFx.playError();
+        this.setActionStatus(res.error || 'Could not sync Stripe account.', this.p.amber);
+      }
+      this.refreshStripeUI();
+      return;
+    }
+
+    const res = await createStripeConnectedAccount({
+      name: 'NeuralPay XR · Joey',
+      email,
+    });
+    this.stripeActionBtn.disabled = false;
+    if (res.ok && res.account) {
+      this.state.stripeAccountId = res.account.id;
+      this.state.stripeEmail = res.account.email;
+      const existing = this.state.destinations.find((d) => d.type === 'stripe');
+      if (existing) {
+        existing.stripeAccountId = res.account.id;
+        existing.email = res.account.email;
+        existing.address = res.account.id;
+      }
+      saveState(this.state);
+      this.stripeAccountInfo = res.account;
+      soundFx.playSettlement();
+      this.loadStripeDestinationForPayout();
+      this.setActionStatus(`✓ Created Stripe v2 account: ${res.account.id} (${res.account.email}).`, '#635bff');
+    } else {
+      soundFx.playError();
+      this.setActionStatus(res.error || 'Set STRIPE_SECRET_KEY in .env to create live account.', this.p.amber);
+    }
+    this.refreshStripeUI();
+  }
+
+  private async handleStripeLinkAction(action: 'onboard' | 'subscribe' | 'portal') {
+    if (!this.state.stripeAccountId) {
+      soundFx.playError();
+      this.setActionStatus('Click Create v2 first to link an acct_... ID for ' + (this.state.stripeEmail || DEFAULT_STRIPE_EMAIL), this.p.amber);
+      return;
+    }
+    const res =
+      action === 'onboard'
+        ? await requestStripeOnboardingLink(this.state.stripeAccountId)
+        : await requestStripePortalOrSubscribe(this.state.stripeAccountId, action);
+    if (!res.ok) {
+      soundFx.playError();
+      this.setActionStatus(res.error || `Stripe ${action} unavailable.`, this.p.amber);
+      return;
+    }
+    if (
+      action === 'subscribe' &&
+      'client_secret' in res &&
+      typeof res.client_secret === 'string' &&
+      res.client_secret
+    ) {
+      const mounted = await mountEmbeddedCheckoutForm(res.client_secret, {
+        title: 'Platform Subscription',
+      });
+      if (!mounted.ok) {
+        soundFx.playError();
+        this.setActionStatus(mounted.error || 'Could not open embedded Checkout form.', this.p.amber);
+        return;
+      }
+      soundFx.playSettlement();
+      this.setActionStatus('Embedded subscription Checkout ready.', '#635bff');
+      return;
+    }
+    if (!res.url) {
+      soundFx.playError();
+      this.setActionStatus(res.error || `Stripe ${action} unavailable.`, this.p.amber);
+      return;
+    }
+    try {
+      if (typeof navigator !== 'undefined' && navigator.clipboard) {
+        await navigator.clipboard.writeText(res.url);
+      }
+    } catch {
+      // Clipboard may be restricted inside some iframes.
+    }
+    soundFx.playSettlement();
+    this.setActionStatus(`✓ Stripe ${action} link ready & copied to clipboard.`, '#635bff');
   }
 
   private toggleLocale() {
@@ -5284,6 +8655,7 @@ class NeuralPayScene extends xb.Script {
     this.fxUsdcText.text = `USDC €${this.rates.USDC.toFixed(3)}`;
 
     this.ribbonChart.setBalances(this.state.balances, this.rates);
+    this.syncSpatialPanelsTelemetry();
     this.refreshAllocationBars();
     this.refreshTreasuryAndAutomationUI();
     if (this.signalsSubTab === 'montecarlo') {
@@ -5314,6 +8686,8 @@ class NeuralPayScene extends xb.Script {
     if (rail.destinationType === 'iban') {
       const tier = getFeeTier(this.activeFeeTierId);
       this.quoteFeeText.text = `${formatEur(quote.feeEur)} (${tier.shortLabel} · ${feePct}%)`;
+    } else if (rail.destinationType === 'stripe') {
+      this.quoteFeeText.text = `${formatEur(quote.feeEur)} (Stripe Connect · ${feePct}% cap €12.30)`;
     } else {
       const net = getCryptoNetwork(this.activeNetworkId);
       this.quoteFeeText.text = `${formatEur(quote.feeEur)} (incl. €${net.estimatedFeeEur.toFixed(2)} gas)`;
@@ -5481,9 +8855,15 @@ class NeuralPayScene extends xb.Script {
       this.ibansListPanel.remove(c);
     });
 
-    const ibans = this.state.destinations.filter((d) => d.type === 'iban');
-    ibans.slice(0, 3).forEach((dest) => {
-      const bank = lookupBankByIban(dest.address);
+    const sorted = sortEasyDestinations(this.state.destinations);
+    sorted.slice(0, 8).forEach((dest) => {
+      const bank = dest.type === 'iban' ? lookupBankByIban(dest.address) : null;
+      const badgeColor =
+        dest.type === 'stripe' ? '#635bff' : dest.type === 'wallet' ? p.cyan : p.emerald;
+      const subtitle =
+        dest.type === 'iban'
+          ? `${maskDestination(dest.address, 'iban')} · ${dest.bic || bank?.bic || ''}`
+          : maskDestination(dest.address, dest.type);
       const row = new xb.UIPanel({
         style: {
           width: '100%',
@@ -5493,23 +8873,49 @@ class NeuralPayScene extends xb.Script {
           gap: 5,
           padding: 7,
           borderRadius: 9,
-          backgroundColor: p.panelInset,
+          backgroundColor: dest.isDefault ? '#123b34' : p.panelInset,
           borderWidth: 1,
-          borderColor: p.panelBorder,
+          borderColor: dest.isDefault ? p.emerald : p.panelBorder,
         },
         children: [
           new xb.UIPanel({
             style: {flexDirection: 'column', gap: 1, flexGrow: 1},
             children: [
               new xb.UIText({
-                text: dest.label,
-                style: {fontSize: 11, fontWeight: 'bold', color: p.textPrimary},
+                text: `${dest.isDefault ? '★ ' : ''}${dest.label}`,
+                style: {
+                  fontSize: 11,
+                  fontWeight: 'bold',
+                  color: dest.isDefault ? '#f5f5ef' : p.textPrimary,
+                },
               }),
               new xb.UIText({
-                text: `${maskDestination(dest.address, 'iban')} · ${dest.bic || bank.bic}`,
-                style: {fontSize: 9, color: p.emerald},
+                text: subtitle,
+                style: {fontSize: 9, color: dest.isDefault ? '#a7f3d0' : badgeColor},
               }),
             ],
+          }),
+          new xb.UIButton({
+            label: dest.isDefault ? '★' : '☆',
+            ariaLabel: `Pin ${dest.label} as default destination`,
+            style: {
+              fontSize: 10,
+              fontWeight: 'bold',
+              paddingLeft: 6,
+              paddingRight: 6,
+              paddingTop: 4,
+              paddingBottom: 4,
+              borderRadius: 7,
+              backgroundColor: dest.isDefault ? p.goldSoft : p.panelBg,
+              color: dest.isDefault ? p.gold : p.textMuted,
+            },
+            onClick: () => {
+              this.state.destinations = setDefaultEasyDestination(this.state.destinations, dest.id);
+              saveState(this.state);
+              this.rebuildSavedIbans();
+              soundFx.playTick(700);
+              this.setActionStatus(`Pinned "${dest.label}" as default destination.`, p.emerald);
+            },
           }),
           new xb.UIButton({
             label: 'Use',
@@ -5521,28 +8927,32 @@ class NeuralPayScene extends xb.Script {
               paddingTop: 4,
               paddingBottom: 4,
               borderRadius: 7,
-              backgroundColor: p.emeraldSoft,
-              color: p.emerald,
+              backgroundColor: dest.isDefault ? '#10b981' : p.emeraldSoft,
+              color: dest.isDefault ? '#f5f5ef' : p.emerald,
             },
             onClick: () => {
               this.activeRailId =
-                dest.defaultRail === 'crypto_wallet' ||
-                dest.defaultRail === 'crypto_swap' ||
-                dest.defaultRail === 'rebalance'
-                  ? 'sepa_instant'
+                dest.defaultRail === 'crypto_swap' || dest.defaultRail === 'rebalance'
+                  ? dest.type === 'stripe'
+                    ? 'stripe_connect'
+                    : dest.type === 'wallet'
+                      ? 'crypto_wallet'
+                      : 'sepa_instant'
                   : dest.defaultRail;
               this.destinationValue = dest.address;
               this.recipientValue = dest.recipient;
-              this.bicOverride = dest.bic || bank.bic;
               this.destInput.value = dest.address;
               this.recipientInput.value = dest.recipient;
-              this.bicInput.value = this.bicOverride;
+              if (dest.type === 'iban') {
+                this.bicOverride = dest.bic || bank?.bic || '';
+                this.bicInput.value = this.bicOverride;
+              }
               this.cancelPendingAuth();
               soundFx.playTick(720);
               this.syncRailUI(false);
               this.refreshValidation();
               this.refreshQuote();
-              this.setActionStatus(`Loaded IBAN: ${dest.label}`, p.emerald);
+              this.setActionStatus(`Loaded destination: ${dest.label}`, badgeColor);
             },
           }),
         ],
@@ -5555,19 +8965,43 @@ class NeuralPayScene extends xb.Script {
     this.refreshValidation();
     const rail = getRail(this.activeRailId);
 
+    const draftResult = buildEasyPayoutDestination({
+      type: rail.destinationType,
+      label: this.recipientValue.trim() || `${rail.shortLabel} Dest`,
+      recipient: this.recipientValue.trim(),
+      address: this.destinationValue,
+      bic: this.bicOverride,
+      defaultRail: rail.id,
+    });
+
+    if (!draftResult.ok || !draftResult.destination) {
+      soundFx.playError();
+      const ruleId =
+        rail.destinationType === 'wallet' ? 'FG-005' : rail.destinationType === 'stripe' ? 'FG-006' : 'FG-003';
+      this.recordAuditEvent(
+        ruleId,
+        'BLOCK',
+        'Save Destination',
+        draftResult.error || 'Invalid destination',
+        this.destinationValue.slice(0, 14),
+      );
+      this.setActionStatus(
+        draftResult.error || 'Enter a valid payout destination before saving.',
+        this.p.red,
+      );
+      return;
+    }
+
+    const dest = draftResult.destination;
+    this.state.destinations = upsertEasyDestination(this.state.destinations, dest);
+
     if (rail.destinationType === 'wallet') {
-      const check = validateCryptoWallet(this.destinationValue);
-      if (!check.valid) {
-        soundFx.playError();
-        this.setActionStatus('Enter a valid 0x… or bc1… wallet address first.', this.p.red);
-        return;
-      }
       const wallet: LinkedWallet = {
         id: `wal-${Date.now()}`,
-        label: (this.recipientValue.trim() || 'Linked Wallet').slice(0, 22),
-        address: check.normalized,
+        label: dest.label.slice(0, 22),
+        address: dest.address,
         networkId:
-          check.countryCode === 'BTC'
+          dest.countryOrNetwork.includes('Bitcoin')
             ? 'bitcoin'
             : this.activeNetworkId === 'bitcoin'
               ? 'base'
@@ -5576,44 +9010,13 @@ class NeuralPayScene extends xb.Script {
         verifiedAt: Date.now(),
       };
       this.upsertLinkedWallet(wallet);
-      this.setLeftTab('dest');
-      soundFx.playTick(760);
-      this.setActionStatus(`Linked wallet "${wallet.label}".`, this.p.cyan);
-      return;
     }
 
-    const ibanCheck = validateIban(this.destinationValue);
-    if (!ibanCheck.valid) {
-      soundFx.playError();
-      this.setActionStatus('Enter a valid ISO 13616 IBAN before saving.', this.p.red);
-      return;
-    }
-    const bank = lookupBankByIban(ibanCheck.normalized);
-    const label = (
-      this.recipientValue.trim() || `${ibanCheck.countryCode} Beneficiary`
-    ).slice(0, 22);
-    const newDest = {
-      id: `dest-${Date.now()}`,
-      label,
-      type: 'iban' as const,
-      address: ibanCheck.formatted,
-      recipient: this.recipientValue.trim() || label,
-      defaultRail: rail.id,
-      countryOrNetwork: `${ibanCheck.countryName} · SEPA`,
-      bic: validateBic(this.bicOverride) ? this.bicOverride.toUpperCase() : bank.bic,
-    };
-    this.state.destinations = [
-      newDest,
-      ...this.state.destinations.filter(
-        (d) =>
-          d.address.replace(/\s+/g, '').toUpperCase() !== ibanCheck.normalized,
-      ),
-    ].slice(0, 5);
     saveState(this.state);
     this.rebuildSavedIbans();
     this.setLeftTab('dest');
     soundFx.playTick(760);
-    this.setActionStatus(`Saved IBAN "${newDest.label}".`, this.p.emerald);
+    this.setActionStatus(`Saved Easy Payout destination "${dest.label}".`, this.p.emerald);
   }
 
   private cancelPendingAuth() {
@@ -5621,6 +9024,8 @@ class NeuralPayScene extends xb.Script {
     this.authCodeInputValue = '';
     this.authCodeInput.value = '';
     this.authPanel.visible = false;
+    this.mobileView?.sync();
+    this.bankingView?.sync();
   }
 
   private async handlePrimarySendClick() {
@@ -5638,6 +9043,14 @@ class NeuralPayScene extends xb.Script {
 
     if (!this.validation.valid) {
       soundFx.playError();
+      const ruleId = rail.destinationType === 'iban' ? 'FG-003' : 'FG-005';
+      this.recordAuditEvent(
+        ruleId,
+        'BLOCK',
+        `Send (${rail.shortLabel})`,
+        this.validation.message,
+        maskDestination(this.destinationValue || '', rail.destinationType),
+      );
       this.setActionStatus(this.validation.message, this.p.red);
       return;
     }
@@ -5653,6 +9066,12 @@ class NeuralPayScene extends xb.Script {
     const available = this.state.balances[rail.sourceAsset];
     if (quote.sourceAmount > available) {
       soundFx.playError();
+      this.recordAuditEvent(
+        'FG-011',
+        'BLOCK',
+        `Send (${rail.shortLabel})`,
+        `Insufficient ${rail.sourceAsset} balance (${formatAssetAmount(available, rail.sourceAsset)} available)`,
+      );
       this.setActionStatus(
         `Insufficient ${rail.sourceAsset} balance (${formatAssetAmount(available, rail.sourceAsset)} available).`,
         this.p.red,
@@ -5660,10 +9079,47 @@ class NeuralPayScene extends xb.Script {
       return;
     }
 
+    if (rail.destinationType === 'iban') {
+      const gwCheck = await validateIbanWithGateway({
+        iban: this.validation.normalized,
+        bic: (this.bicOverride || '').trim().toUpperCase() || undefined,
+        recipient: this.recipientValue.trim(),
+        currency: this.activePayoutCurrency,
+      });
+      if (gwCheck.reachable && gwCheck.result && !gwCheck.result.valid) {
+        soundFx.playError();
+        this.recordAuditEvent(
+          'FG-003',
+          'BLOCK',
+          'Gateway Recipient Check',
+          gwCheck.result.error || 'Server rejected beneficiary IBAN/BIC',
+          maskDestination(this.validation.normalized, 'iban'),
+        );
+        this.setActionStatus(
+          gwCheck.result.error || 'IBAN/BIC rejected by payout gateway.',
+          this.p.red,
+        );
+        return;
+      }
+      if (gwCheck.reachable && gwCheck.result?.valid) {
+        if (gwCheck.result.bankName) this.detectedBankName = gwCheck.result.bankName;
+        if (!this.bicOverride && gwCheck.result.resolvedBic) {
+          this.bicOverride = gwCheck.result.resolvedBic;
+        }
+      }
+    }
+
     if (rail.destinationType === 'iban' && this.state.liveMode) {
       const bic = (this.bicOverride || '').trim().toUpperCase();
       if (!validateBic(bic)) {
         soundFx.playError();
+        this.recordAuditEvent(
+          'FG-004',
+          'BLOCK',
+          'Live IBAN Check',
+          `Invalid BIC/SWIFT code (${bic || 'empty'})`,
+          maskDestination(this.validation.normalized, 'iban'),
+        );
         this.setActionStatus(
           'Invalid BIC/SWIFT code (requires 8 or 11 chars, ISO 9362).',
           this.p.red,
@@ -5715,6 +9171,13 @@ class NeuralPayScene extends xb.Script {
     if (!this.pendingAuth) return;
     if (this.authCodeInputValue.trim() !== this.pendingAuth.code) {
       soundFx.playError();
+      this.recordAuditEvent(
+        'FG-006',
+        'LOCK',
+        '2FA Authorization',
+        'Submitted authorization code did not match challenge',
+        maskDestination(this.validation.normalized || this.destinationValue, 'iban'),
+      );
       this.setActionStatus('Authorization code mismatch. Check the 6-digit code shown.', this.p.red);
       return;
     }
@@ -5743,6 +9206,7 @@ class NeuralPayScene extends xb.Script {
     this.settleProgress.value = 0.1;
     this.sendButton.disabled = true;
     this.vault.triggerSettlementBurst(burstColor);
+    this.spatialPanels?.triggerBurst(this.activeRailId);
     soundFx.playTick(840);
     this.setActionStatus(
       `Routing ${formatEur(quote.netEur)} via ${
@@ -5811,6 +9275,8 @@ class NeuralPayScene extends xb.Script {
     this.state.history.unshift(record);
     this.state.history = this.state.history.slice(0, 40);
     saveState(this.state);
+    if (this.cloudUser) void upsertPayoutDoc(this.cloudUser, record);
+    this.refreshStatementPackUI();
 
     this.settling = false;
     this.settleProgress.value = 1;
@@ -5826,6 +9292,153 @@ class NeuralPayScene extends xb.Script {
       `✓ ${record.status}: ${record.refCode} · ${formatEur(record.netEur)} → ${record.destinationMasked}`,
       this.p.emerald,
     );
+
+    if (rail.destinationType === 'iban') {
+      const gwRail: GatewayRail =
+        this.activePayoutCurrency !== 'EUR' || rail.id === 'swift_lowfee'
+          ? 'swift'
+          : this.activeFeeTierId === 'economy'
+            ? 'sepa_credit'
+            : 'sepa_instant';
+      void this.dispatchIbanToGateway(record, {
+        iban: this.validation.normalized || this.destinationValue,
+        bic: record.bic,
+        recipient: record.recipient,
+        amount: quote.amountEur,
+        currency: this.activePayoutCurrency,
+        rail: gwRail,
+        reference: record.remittanceRef || record.refCode,
+        idempotencyKey: record.refCode,
+      });
+    }
+  }
+
+  private async refreshIbanGatewayStatus() {
+    const status = await fetchIbanGatewayStatus();
+    this.gatewayMode = status.gatewayMode;
+    this.syncSpatialPanelsTelemetry();
+    if (!this.gatewayStatusText) return;
+    if (!status.reachable) {
+      this.gatewayStatusText.text = 'SEPA / SWIFT Gateway · Local validation mode (start server.ts for live tracking)';
+      this.gatewayStatusText.style.color = this.p.textMuted;
+      return;
+    }
+    this.gatewayStatusText.text =
+      status.gatewayMode === 'live'
+        ? `SEPA / SWIFT Gateway · Live Provider (${status.trackedCount} tracked)`
+        : `SEPA / SWIFT Gateway · Sandbox Active (${status.trackedCount} tracked)`;
+    this.gatewayStatusText.style.color = status.gatewayMode === 'live' ? this.p.emerald : this.p.cyan;
+  }
+
+  private async dispatchIbanToGateway(
+    record: TransferRecord,
+    params: {
+      iban: string;
+      bic?: string;
+      recipient: string;
+      amount: number;
+      currency: FiatCurrency;
+      rail: GatewayRail;
+      reference: string;
+      idempotencyKey: string;
+    },
+  ) {
+    const res = await submitIbanPayoutToGateway(params);
+    if (!res.reachable) return;
+    if (!res.ok || !res.payout) {
+      this.recordAuditEvent(
+        'FG-003',
+        'BLOCK',
+        'IBAN Gateway Submit',
+        res.error || 'Gateway rejected transfer',
+        record.destinationMasked,
+      );
+      this.setActionStatus(res.error || 'IBAN gateway rejected payout.', this.p.amber);
+      return;
+    }
+    const target = this.state.history.find((tx) => tx.id === record.id);
+    if (target) {
+      target.gatewayPayoutId = res.payout.id;
+      target.gatewayStatus = res.payout.status;
+      target.gatewayRail = res.payout.rail;
+      if (!target.integrityHash) target.integrityHash = res.payout.integrityHash;
+      saveState(this.state);
+      if (this.cloudUser) void upsertPayoutDoc(this.cloudUser, target);
+      this.rebuildLedger();
+      void this.refreshIbanGatewayStatus();
+      this.setActionStatus(
+        `Gateway tracking active (${res.payout.rail.toUpperCase()} · ${res.payout.status.toUpperCase()}) · ${res.payout.id}`,
+        this.p.cyan,
+      );
+    }
+  }
+
+  private async pollActiveGatewayPayouts() {
+    const active = this.state.history.filter(
+      (tx) =>
+        tx.gatewayPayoutId &&
+        (tx.gatewayStatus === 'submitted' || tx.gatewayStatus === 'clearing'),
+    );
+    if (active.length === 0) return;
+    let changed = false;
+    for (const tx of active.slice(0, 2)) {
+      if (!tx.gatewayPayoutId) continue;
+      const res = await fetchGatewayPayoutStatus(tx.gatewayPayoutId);
+      if (res.ok && res.payout && res.payout.status !== tx.gatewayStatus) {
+        tx.gatewayStatus = res.payout.status;
+        changed = true;
+      }
+    }
+    if (changed) {
+      saveState(this.state);
+      if (this.cloudUser) {
+        active.forEach((tx) => {
+          void upsertPayoutDoc(this.cloudUser, tx);
+        });
+      }
+      this.rebuildLedger();
+      void this.refreshIbanGatewayStatus();
+    }
+  }
+
+  private async handleGatewayTrack(tx: TransferRecord) {
+    if (!tx.gatewayPayoutId) return;
+    const res = await fetchGatewayPayoutStatus(tx.gatewayPayoutId);
+    if (!res.ok || !res.payout) {
+      soundFx.playError();
+      this.setActionStatus(res.error || 'Could not fetch gateway payout status.', this.p.amber);
+      return;
+    }
+    tx.gatewayStatus = res.payout.status;
+    saveState(this.state);
+    if (this.cloudUser) void upsertPayoutDoc(this.cloudUser, tx);
+    this.rebuildLedger();
+    soundFx.playTick(740);
+    const lastStep = res.payout.statusHistory[res.payout.statusHistory.length - 1];
+    this.setActionStatus(
+      `${res.payout.rail.toUpperCase()} · ${res.payout.status.toUpperCase()}: ${lastStep?.note || res.payout.id}`,
+      res.payout.status === 'settled'
+        ? this.p.emerald
+        : res.payout.status === 'failed' || res.payout.status === 'cancelled'
+          ? this.p.red
+          : this.p.cyan,
+    );
+  }
+
+  private async handleGatewayCancel(tx: TransferRecord) {
+    if (!tx.gatewayPayoutId) return;
+    const res = await cancelGatewayPayout(tx.gatewayPayoutId);
+    if (!res.ok || !res.payout) {
+      soundFx.playError();
+      this.setActionStatus(res.error || 'Could not cancel payout.', this.p.amber);
+      return;
+    }
+    tx.gatewayStatus = res.payout.status;
+    saveState(this.state);
+    if (this.cloudUser) void upsertPayoutDoc(this.cloudUser, tx);
+    this.rebuildLedger();
+    soundFx.playTick(560);
+    this.setActionStatus(`Cancelled gateway payout ${tx.gatewayPayoutId}.`, this.p.amber);
   }
 
   private getFilteredHistory(): TransferRecord[] {
@@ -5835,8 +9448,11 @@ class NeuralPayScene extends xb.Script {
           (tx) =>
             tx.railId !== 'crypto_wallet' &&
             tx.railId !== 'crypto_swap' &&
-            tx.railId !== 'rebalance',
+            tx.railId !== 'rebalance' &&
+            tx.railId !== 'stripe_connect',
         );
+      case 'stripe':
+        return this.state.history.filter((tx) => tx.railId === 'stripe_connect');
       case 'crypto':
         return this.state.history.filter((tx) => tx.railId === 'crypto_wallet');
       case 'authorized':
@@ -5866,6 +9482,21 @@ class NeuralPayScene extends xb.Script {
   }
 
   private exportLedgerCsv() {
+    if (this.activeLedgerFilter === 'audit') {
+      if (this.state.auditLog.length === 0) {
+        soundFx.playError();
+        this.setActionStatus('No FraudGuard audit events to export yet.', this.p.amber);
+        return;
+      }
+      const csv = buildAuditCsv(this.state.auditLog);
+      downloadTextFile('neuralpay-fraudguard-audit.csv', csv, 'text/csv;charset=utf-8');
+      soundFx.playTick(780);
+      this.setActionStatus(
+        `Exported ${this.state.auditLog.length} FraudGuard audit event(s) to CSV.`,
+        this.p.gold,
+      );
+      return;
+    }
     const rows = this.getFilteredHistory();
     if (rows.length === 0) {
       soundFx.playError();
@@ -5920,11 +9551,75 @@ class NeuralPayScene extends xb.Script {
 
   private rebuildLedger() {
     const p = this.p;
-    const filtered = this.getFilteredHistory();
-    this.ledgerCountText.text = `${filtered.length}/${this.state.history.length} shown`;
     this.ledgerScroll.children.slice().forEach((child) => {
       this.ledgerScroll.remove(child);
     });
+
+    if (this.activeLedgerFilter === 'audit') {
+      const events = this.state.auditLog;
+      this.ledgerCountText.text = `${events.length} blocked`;
+      if (events.length === 0) {
+        this.ledgerScroll.add(
+          new xb.UIText({
+            text: 'No blocked FraudGuard events recorded yet.',
+            style: {
+              fontSize: 12,
+              color: p.textMuted,
+              textAlign: 'center',
+              paddingTop: 24,
+            },
+          }),
+        );
+        return;
+      }
+      events.slice(0, 30).forEach((ev) => {
+        const sevColor =
+          ev.severity === 'BLOCK' ? p.red : ev.severity === 'LOCK' ? p.gold : p.amber;
+        const meta = ev.targetMasked ? `${ev.action} · ${ev.targetMasked}` : ev.action;
+        this.ledgerScroll.add(
+          new xb.UIPanel({
+            style: {
+              width: '100%',
+              flexDirection: 'column',
+              gap: 2,
+              flexShrink: 0,
+              padding: 9,
+              borderRadius: 11,
+              backgroundColor: p.panelInset,
+              borderWidth: 1,
+              borderColor: sevColor,
+            },
+            children: [
+              new xb.UIPanel({
+                style: {width: '100%', flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center'},
+                children: [
+                  new xb.UIText({
+                    text: `${ev.ruleId} · ${ev.severity}`,
+                    style: {fontSize: 10, fontWeight: 'bold', color: sevColor},
+                  }),
+                  new xb.UIText({
+                    text: formatTimeAgo(ev.timestamp),
+                    style: {fontSize: 9, color: p.textMuted},
+                  }),
+                ],
+              }),
+              new xb.UIText({
+                text: meta,
+                style: {fontSize: 11, fontWeight: 'bold', color: p.textPrimary},
+              }),
+              new xb.UIText({
+                text: ev.reason,
+                style: {fontSize: 9, color: p.textSecondary},
+              }),
+            ],
+          }),
+        );
+      });
+      return;
+    }
+
+    const filtered = this.getFilteredHistory();
+    this.ledgerCountText.text = `${filtered.length}/${this.state.history.length} shown`;
 
     if (filtered.length === 0) {
       this.ledgerScroll.add(
@@ -6041,6 +9736,78 @@ class NeuralPayScene extends xb.Script {
         }),
       ];
 
+      if (tx.gatewayPayoutId && tx.gatewayStatus) {
+        const gwColorMap: Record<GatewayPayoutStatus, string> = {
+          submitted: p.gold,
+          clearing: p.cyan,
+          settled: p.emerald,
+          failed: p.red,
+          cancelled: p.textMuted,
+        };
+        const gwColor = gwColorMap[tx.gatewayStatus];
+        const gwBtns: xb.UIElement[] = [
+          new xb.UIButton({
+            label: 'Track',
+            style: {
+              fontSize: 8,
+              fontWeight: 'bold',
+              paddingLeft: 6,
+              paddingRight: 6,
+              paddingTop: 2,
+              paddingBottom: 2,
+              borderRadius: 5,
+              backgroundColor: p.cyanSoft,
+              color: p.cyan,
+            },
+            onClick: () => {
+              void this.handleGatewayTrack(tx);
+            },
+          }),
+        ];
+        if (tx.gatewayStatus === 'submitted') {
+          gwBtns.push(
+            new xb.UIButton({
+              label: 'Cancel',
+              style: {
+                fontSize: 8,
+                fontWeight: 'bold',
+                paddingLeft: 6,
+                paddingRight: 6,
+                paddingTop: 2,
+                paddingBottom: 2,
+                borderRadius: 5,
+                backgroundColor: p.panelBg,
+                color: p.red,
+              },
+              onClick: () => {
+                void this.handleGatewayCancel(tx);
+              },
+            }),
+          );
+        }
+        children.push(
+          new xb.UIPanel({
+            style: {
+              width: '100%',
+              flexDirection: 'row',
+              justifyContent: 'space-between',
+              alignItems: 'center',
+              gap: 4,
+            },
+            children: [
+              new xb.UIText({
+                text: `GW ${(tx.gatewayRail || 'sepa').toUpperCase()} · ${tx.gatewayStatus.toUpperCase()}`,
+                style: {fontSize: 8, fontWeight: 'bold', color: gwColor},
+              }),
+              new xb.UIPanel({
+                style: {flexDirection: 'row', gap: 4},
+                children: gwBtns,
+              }),
+            ],
+          }),
+        );
+      }
+
       if (tx.integrityHash) {
         children.push(
           new xb.UIText({
@@ -6113,6 +9880,8 @@ class NeuralPayScene extends xb.Script {
     this.statusBannerColor = color;
     this.actionStatusText.text = text;
     this.actionStatusText.style.color = color;
+    this.mobileView?.sync();
+    this.bankingView?.sync();
   }
 
   onHoverEnter(event: xb.SelectEvent) {
@@ -6122,6 +9891,8 @@ class NeuralPayScene extends xb.Script {
       this.ribbonChart.setHovered(true);
     } else if (event.target === this.receiptCard.hitTarget) {
       this.receiptCard.setHovered(true);
+    } else {
+      this.spatialPanels?.setHovered(event.target, true);
     }
   }
 
@@ -6133,7 +9904,14 @@ class NeuralPayScene extends xb.Script {
         if (info.isBacktest) {
           this.chartCaptionMeta.text = `BACKTEST · ${info.timeLabel} · €${Math.round(info.price).toLocaleString('en-US')} (${sign}${info.pctFromStart.toFixed(1)}%)`;
         } else if (typeof info.p10 === 'number' && typeof info.p90 === 'number') {
-          this.chartCaptionMeta.text = `${info.timeLabel} · P50 €${Math.round(info.price).toLocaleString('en-US')} (${sign}${info.pctFromStart.toFixed(1)}%) · P10 €${Math.round(info.p10).toLocaleString('en-US')} – P90 €${Math.round(info.p90).toLocaleString('en-US')}`;
+          if (typeof info.compareP50 === 'number') {
+            const diff = info.compareP50 - info.price;
+            const dSign = diff >= 0 ? '+' : '';
+            const bName = info.compareLabel || 'B';
+            this.chartCaptionMeta.text = `${info.timeLabel} · A €${Math.round(info.price).toLocaleString('en-US')} vs ${bName} €${Math.round(info.compareP50).toLocaleString('en-US')} (${dSign}€${Math.round(diff).toLocaleString('en-US')})`;
+          } else {
+            this.chartCaptionMeta.text = `${info.timeLabel} · P50 €${Math.round(info.price).toLocaleString('en-US')} (${sign}${info.pctFromStart.toFixed(1)}%) · P10 €${Math.round(info.p10).toLocaleString('en-US')} – P90 €${Math.round(info.p90).toLocaleString('en-US')}`;
+          }
         } else {
           const priceStr =
             this.activeChartAsset === 'USDC'
@@ -6154,10 +9932,34 @@ class NeuralPayScene extends xb.Script {
       this.chartCaptionMeta.text = this.defaultChartCaptionMeta;
     } else if (event.target === this.receiptCard.hitTarget) {
       this.receiptCard.setHovered(false);
+    } else {
+      this.spatialPanels?.setHovered(event.target, false);
     }
   }
 
   onObjectSelectEnd(event: xb.SelectEvent) {
+    const panelSpec = this.spatialPanels?.matchHitTarget(event.target);
+    if (panelSpec) {
+      this.activeRailId = panelSpec.railId;
+      this.cancelPendingAuth();
+      this.syncRailUI(true);
+      if (panelSpec.chartAsset) {
+        this.activeChartAsset = panelSpec.chartAsset;
+        this.syncSignalsAndChart();
+      }
+      this.refreshValidation();
+      this.refreshQuote();
+      this.vault.triggerSettlementBurst(panelSpec.accentColor);
+      this.spatialPanels.triggerBurst(panelSpec.railId);
+      soundFx.playTick(panelSpec.cluster === 'crypto' ? 790 : 710);
+      this.setActionStatus(
+        `3D ${panelSpec.cluster === 'crypto' ? 'Crypto' : 'IBAN'} Panel → ${getRail(panelSpec.railId).label}`,
+        panelSpec.accentColor,
+      );
+      event.stopPropagation();
+      return;
+    }
+
     if (event.target === this.vault.hitTarget) {
       const payoutRails = RAILS.filter((r) => r.id !== 'crypto_swap' && r.id !== 'rebalance');
       const idx = payoutRails.findIndex((r) => r.id === this.activeRailId);
@@ -6168,6 +9970,7 @@ class NeuralPayScene extends xb.Script {
       this.refreshValidation();
       this.refreshQuote();
       this.vault.triggerSettlementBurst(next.accentColor);
+      this.spatialPanels?.triggerBurst(next.id);
       soundFx.playTick(740);
       this.setActionStatus(`Vault switched rail → ${next.label}`, next.accentColor);
       event.stopPropagation();
@@ -6206,7 +10009,9 @@ class NeuralPayScene extends xb.Script {
 
   update() {
     const dt = xb.getDeltaTime();
+    this.spatialStage?.update(dt);
     this.vault.update(dt);
+    this.spatialPanels?.update(dt);
     this.ribbonChart.update(dt);
     this.receiptCard.update(dt);
 
@@ -6226,7 +10031,7 @@ class NeuralPayScene extends xb.Script {
     }
 
     this.fxPollTimer += dt;
-    if (this.fxPollTimer > 45 && !this.settling) {
+    if (this.fxPollTimer > 180 && !this.settling) {
       this.fxPollTimer = 0;
       void this.refreshLiveMarketData(false);
     }
@@ -6249,6 +10054,12 @@ class NeuralPayScene extends xb.Script {
       if (Date.now() - last >= AUTO_REBALANCE_INTERVAL_MS) {
         this.runScheduledAutoRebalance(false);
       }
+    }
+
+    this.gatewayPollTimer += dt;
+    if (this.gatewayPollTimer > 12 && this.gatewayMode !== 'offline') {
+      this.gatewayPollTimer = 0;
+      void this.pollActiveGatewayPayouts();
     }
   }
 
@@ -6388,6 +10199,14 @@ class NeuralPayScene extends xb.Script {
       this.csvFileInput.remove();
       this.csvFileInput = null;
     }
+    if (this.authUnsub) {
+      this.authUnsub();
+      this.authUnsub = undefined;
+    }
+    this.mobileView?.dispose();
+    this.bankingView?.dispose();
+    this.spatialStage?.dispose();
+    this.spatialPanels?.dispose();
     this.vault.dispose();
     this.ribbonChart.dispose();
     this.receiptCard.dispose();
@@ -6408,7 +10227,13 @@ document.addEventListener('DOMContentLoaded', () => {
   options.xrButton.showEnterSimulatorButton = true;
 
   xb.add(scene);
-  void xb.init(options).then(() => {
-    scene.attachSessionFallback();
-  });
+  void xb
+    .init(options)
+    .then(() => {
+      scene.attachSessionFallback();
+    })
+    .catch((err) => {
+      console.warn('XR initialization fallback:', err);
+      scene.attachSessionFallback();
+    });
 });

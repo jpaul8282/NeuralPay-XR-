@@ -9,10 +9,11 @@ export type RailId =
   | 'crypto_wallet'
   | 'crypto_swap'
   | 'rebalance'
-  | 'batch_iban';
+  | 'batch_iban'
+  | 'stripe_connect';
 
 export type ChartTimeframe = '24H' | '7D' | '30D';
-export type ThemeMode = 'obsidian' | 'champagne';
+export type ThemeMode = 'obsidian' | 'champagne' | 'daylight';
 export type LayoutMode = 'deck' | 'compact';
 export type ScheduleFrequency = 'weekly' | 'biweekly' | 'monthly';
 export type FiatCurrency = 'EUR' | 'USD' | 'GBP';
@@ -68,7 +69,7 @@ export interface RailConfig {
   id: RailId;
   label: string;
   shortLabel: string;
-  destinationType: 'iban' | 'wallet';
+  destinationType: 'iban' | 'wallet' | 'stripe';
   sourceAsset: AssetSymbol;
   targetCurrency: 'EUR' | 'USDC' | 'BTC' | 'ETH';
   feePercent: number;
@@ -82,13 +83,18 @@ export interface RailConfig {
 export interface PayoutDestination {
   id: string;
   label: string;
-  type: 'iban' | 'wallet';
+  type: 'iban' | 'wallet' | 'stripe';
   address: string;
   recipient: string;
   defaultRail: RailId;
   countryOrNetwork: string;
   bic?: string;
+  email?: string;
+  stripeAccountId?: string;
+  isDefault?: boolean;
 }
+
+export type GatewayPayoutStatus = 'submitted' | 'clearing' | 'settled' | 'failed' | 'cancelled';
 
 export interface TransferRecord {
   id: string;
@@ -125,16 +131,57 @@ export interface TransferRecord {
   integrityHash?: string;
   isoXmlPayload?: string;
   isAutoSweep?: boolean;
+  gatewayPayoutId?: string;
+  gatewayStatus?: GatewayPayoutStatus;
+  gatewayRail?: 'sepa_instant' | 'sepa_credit' | 'swift';
 }
 
 export type LedgerFilter =
   | 'all'
   | 'iban'
   | 'crypto'
+  | 'stripe'
   | 'authorized'
   | 'sweep'
   | 'swap'
-  | 'payroll';
+  | 'payroll'
+  | 'audit';
+
+export type FraudGuardSeverity = 'BLOCK' | 'LOCK' | 'THROTTLE';
+
+export interface FraudGuardEvent {
+  id: string;
+  timestamp: number;
+  ruleId: string;
+  severity: FraudGuardSeverity;
+  action: string;
+  reason: string;
+  targetMasked?: string;
+}
+
+export type StandingOrderRail = 'sepa_instant' | 'sepa_credit' | 'swift';
+export type StandingOrderExecutionStatus =
+  | 'succeeded'
+  | 'validation_failed'
+  | 'gateway_rejected'
+  | 'skipped';
+
+export interface StandingOrderExecution {
+  id: string;
+  orderId: string;
+  orderLabel: string;
+  executedAt: number;
+  rail: StandingOrderRail;
+  recipient: string;
+  destinationMasked: string;
+  amountEur: number;
+  currency: FiatCurrency;
+  bic: string;
+  status: StandingOrderExecutionStatus;
+  validationNote: string;
+  gatewayPayoutId?: string;
+  refCode?: string;
+}
 
 export interface ScheduledPayment {
   id: string;
@@ -148,6 +195,18 @@ export interface ScheduledPayment {
   nextDueAt: number;
   enabled: boolean;
   lastRunAt?: number;
+  rail?: StandingOrderRail;
+  currency?: FiatCurrency;
+  dayOfMonth?: number;
+  lastValidationStatus?: 'verified' | 'failed';
+  lastValidationAt?: number;
+  lastValidationNote?: string;
+  executionCount?: number;
+  retryCount?: number;
+  maxRetries?: number;
+  retryQueued?: boolean;
+  lastError?: string;
+  nextRetryAt?: number;
 }
 
 export interface BatchPayoutRow {

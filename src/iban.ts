@@ -53,8 +53,17 @@ export function formatIban(input: string): string {
   return clean.replace(/(.{4})(?=.)/g, '$1 ');
 }
 
-export function maskDestination(value: string, type: 'iban' | 'wallet'): string {
+export function maskDestination(value: string, type: 'iban' | 'wallet' | 'stripe'): string {
   const clean = value.replace(/\s+/g, '');
+  if (type === 'stripe') {
+    if (clean.includes('@')) {
+      const [local, domain] = clean.split('@');
+      const head = local.slice(0, Math.min(4, local.length));
+      return `${head}••••@${domain}`;
+    }
+    if (clean.length <= 10) return clean;
+    return `${clean.slice(0, 7)}…${clean.slice(-4)}`;
+  }
   if (clean.length <= 8) return clean;
   if (type === 'iban') {
     return `${clean.slice(0, 4)} •••• ${clean.slice(-4)}`;

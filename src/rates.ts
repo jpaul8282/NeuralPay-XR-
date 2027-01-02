@@ -129,7 +129,15 @@ export function buildTradingSignal(
  * Fetches live spot EUR prices from CoinGecko's public unauthenticated endpoint.
  * Falls back cleanly to reference rates if offline, blocked, or rate-limited.
  */
+let coingeckoCooldownUntil = 0;
+
 export async function fetchLiveFxRates(): Promise<FxRates> {
+  if (Date.now() < coingeckoCooldownUntil) {
+    return {
+      ...FALLBACK_RATES,
+      updatedAt: Date.now(),
+    };
+  }
   const controller = new AbortController();
   const timeout = window.setTimeout(() => controller.abort(), 5000);
   try {
@@ -137,6 +145,10 @@ export async function fetchLiveFxRates(): Promise<FxRates> {
       'https://api.coingecko.com/api/v3/simple/price?ids=bitcoin,ethereum,usd-coin&vs_currencies=eur,usd,gbp',
       {signal: controller.signal},
     );
+    if (res.status === 429) {
+      coingeckoCooldownUntil = Date.now() + 3 * 60 * 1000;
+      throw new Error('HTTP 429');
+    }
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const data = (await res.json()) as {
       bitcoin?: {eur?: number};
@@ -184,6 +196,14 @@ export async function fetchAssetSignal(
   spotHint: number,
   timeframe: ChartTimeframe = '7D',
 ): Promise<TradingSignal> {
+  if (Date.now() < coingeckoCooldownUntil) {
+    return buildTradingSignal(
+      asset,
+      buildFallbackSeries(asset, spotHint || FALLBACK_RATES[asset], timeframe),
+      'Reference Feed',
+      timeframe,
+    );
+  }
   const controller = new AbortController();
   const timeout = window.setTimeout(() => controller.abort(), 5000);
   try {
@@ -193,6 +213,10 @@ export async function fetchAssetSignal(
       `https://api.coingecko.com/api/v3/coins/${id}/market_chart?vs_currency=eur&days=${days}`,
       {signal: controller.signal},
     );
+    if (res.status === 429) {
+      coingeckoCooldownUntil = Date.now() + 3 * 60 * 1000;
+      throw new Error('HTTP 429');
+    }
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const data = (await res.json()) as {prices?: Array<[number, number]>};
     const raw = data.prices ?? [];

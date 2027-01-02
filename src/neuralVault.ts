@@ -482,7 +482,15 @@ export class NeuralVault {
     this.liveMode = liveMode;
   }
 
-  public setTheme(mode: 'obsidian' | 'champagne') {
+  public setTheme(mode: 'obsidian' | 'champagne' | 'daylight') {
+    if (mode === 'daylight') {
+      this.plinthMat.color.setHex(0xe2e8f0);
+      this.plinthMat.metalness = 0.25;
+      this.finMat.color.setHex(0x0284c7);
+      this.pylonMat.color.setHex(0x64748b);
+      this.shadowMat.opacity = 0.26;
+      return;
+    }
     const isLight = mode === 'champagne';
     this.plinthMat.color.setHex(isLight ? 0xd9cbb3 : 0x1e2633);
     this.plinthMat.metalness = isLight ? 0.35 : 0.48;

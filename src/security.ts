@@ -228,6 +228,39 @@ export function buildLedgerCsv(
   return [headers.map(escapeCsvCell).join(','), ...rows].join('\r\n');
 }
 
+export function buildAuditCsv(
+  events: ReadonlyArray<{
+    timestamp: number;
+    ruleId: string;
+    severity: string;
+    action: string;
+    reason: string;
+    targetMasked?: string;
+  }>,
+): string {
+  const headers = [
+    'Timestamp (ISO)',
+    'Rule ID',
+    'Severity',
+    'Action',
+    'Reason',
+    'Target (Masked)',
+  ];
+  const rows = events.map((ev) =>
+    [
+      new Date(ev.timestamp).toISOString(),
+      ev.ruleId,
+      ev.severity,
+      ev.action,
+      ev.reason,
+      ev.targetMasked || '',
+    ]
+      .map(escapeCsvCell)
+      .join(','),
+  );
+  return [headers.map(escapeCsvCell).join(','), ...rows].join('\r\n');
+}
+
 /**
  * Generates a deterministic 25x25 QR-style matrix (finder squares, timing patterns,
  * alignment pattern, and FNV-1a seeded verification payload modules) with zero external libs.
@@ -339,18 +372,19 @@ export function buildPrintableReceiptHtml(
     remittanceRef?: string;
     feeTierLabel?: string;
   },
-  theme: 'obsidian' | 'champagne' = 'obsidian',
+  theme: 'obsidian' | 'champagne' | 'daylight' = 'obsidian',
 ): string {
   const e = escapeXml;
   const qrPayload = `NPX|${tx.refCode}|${tx.netEur.toFixed(2)}EUR|${tx.destinationMasked}|${tx.integrityHash || 'LOCAL'}`;
   const qrSvg = buildReceiptQrSvg(qrPayload, '#141210', '#ffffff');
+  const isDaylight = theme === 'daylight';
   const isLight = theme === 'champagne';
-  const bg = isLight ? '#f6f0e5' : '#0b1220';
-  const card = isLight ? '#fffdf8' : '#111c30';
-  const ink = isLight ? '#1f1b16' : '#f8fafc';
-  const muted = isLight ? '#6f6252' : '#94a3b8';
-  const accent = isLight ? '#047857' : '#10b981';
-  const border = isLight ? '#d8ccb5' : '#26344d';
+  const bg = isDaylight ? '#eef4fb' : isLight ? '#f6f0e5' : '#0b1220';
+  const card = isDaylight ? '#ffffff' : isLight ? '#fffdf8' : '#111c30';
+  const ink = isDaylight ? '#0f172a' : isLight ? '#1f1b16' : '#f8fafc';
+  const muted = isDaylight ? '#64748b' : isLight ? '#6f6252' : '#94a3b8';
+  const accent = isDaylight ? '#059669' : isLight ? '#047857' : '#10b981';
+  const border = isDaylight ? '#cbd5e1' : isLight ? '#d8ccb5' : '#26344d';
 
   const row = (label: string, val: string) =>
     `<div class="row"><span>${e(label)}</span><strong>${e(val)}</strong></div>`;

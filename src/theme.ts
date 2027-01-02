@@ -82,13 +82,42 @@ export const CHAMPAGNE_PALETTE: ThemePalette = {
   authBg: 'rgba(255, 249, 237, 0.98)',
 };
 
+export const DAYLIGHT_PALETTE: ThemePalette = {
+  mode: 'daylight',
+  label: 'Friendly Daylight',
+  cardBg: 'rgba(248, 250, 252, 0.96)',
+  captionBg: 'rgba(241, 245, 249, 0.94)',
+  panelBg: 'rgba(241, 245, 249, 0.95)',
+  panelBorder: 'rgba(15, 23, 42, 0.14)',
+  panelInset: 'rgba(255, 255, 255, 0.98)',
+  divider: 'rgba(15, 23, 42, 0.12)',
+  textPrimary: '#0f172a',
+  textSecondary: '#334155',
+  textMuted: '#64748b',
+  inverseText: '#ffffff',
+  emerald: '#059669',
+  emeraldSoft: 'rgba(5, 150, 105, 0.13)',
+  cyan: '#0284c7',
+  cyanSoft: 'rgba(2, 132, 199, 0.13)',
+  gold: '#b45309',
+  goldSoft: 'rgba(180, 83, 9, 0.12)',
+  amber: '#d97706',
+  amberSoft: 'rgba(217, 119, 6, 0.13)',
+  red: '#dc2626',
+  indigo: '#4f46e5',
+  indigoSoft: 'rgba(79, 70, 229, 0.12)',
+  authBg: 'rgba(255, 255, 255, 0.99)',
+};
+
 export function getPalette(mode: ThemeMode): ThemePalette {
-  return mode === 'champagne' ? CHAMPAGNE_PALETTE : OBSIDIAN_PALETTE;
+  if (mode === 'daylight') return DAYLIGHT_PALETTE;
+  if (mode === 'champagne') return CHAMPAGNE_PALETTE;
+  return OBSIDIAN_PALETTE;
 }
 
 /**
  * Updates XR Blocks' global UI theme snapshot so built-in dropdowns, sliders,
- * toggles, scrollbars, and text inputs harmonize with Dark Obsidian or Champagne Light.
+ * toggles, scrollbars, and text inputs harmonize with Obsidian, Friendly Daylight, or Champagne Light.
  */
 export function applyXbTheme(mode: ThemeMode): void {
   const p = getPalette(mode);
@@ -97,7 +126,8 @@ export function applyXbTheme(mode: ThemeMode): void {
     colors: {
       surface: p.cardBg,
       raisedSurface: p.panelBg,
-      primary: mode === 'champagne' ? '#9a6b16' : '#38bdf8',
+      primary:
+        mode === 'daylight' ? '#0284c7' : mode === 'champagne' ? '#9a6b16' : '#38bdf8',
       primaryText: p.inverseText,
       text: p.textPrimary,
       secondaryText: p.textSecondary,

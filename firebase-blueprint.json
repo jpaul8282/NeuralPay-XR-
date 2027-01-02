@@ -1,0 +1,416 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Private authenticated user profile stored under /users/{userId}/profile/info.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "maxLength": 200
+        },
+        "displayName": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerId", "email", "displayName", "createdAt", "updatedAt"]
+    },
+    "PayoutRecord": {
+      "title": "PayoutRecord",
+      "description": "Synced outbound payout ledger record (masked destination only, never raw IBAN).",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "refCode": {
+          "type": "string",
+          "maxLength": 32,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "timestamp": {
+          "type": "number"
+        },
+        "railId": {
+          "type": "string",
+          "maxLength": 32
+        },
+        "railLabel": {
+          "type": "string",
+          "maxLength": 48
+        },
+        "recipient": {
+          "type": "string",
+          "maxLength": 100
+        },
+        "destinationMasked": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "amountEur": {
+          "type": "number"
+        },
+        "sourceAmount": {
+          "type": "number"
+        },
+        "sourceAsset": {
+          "type": "string",
+          "enum": ["EUR", "USDC", "BTC", "ETH"]
+        },
+        "feeEur": {
+          "type": "number"
+        },
+        "netEur": {
+          "type": "number"
+        },
+        "liveMode": {
+          "type": "boolean"
+        },
+        "status": {
+          "type": "string",
+          "enum": [
+            "Settled",
+            "Authorized",
+            "Queued",
+            "Swept",
+            "Swapped",
+            "Rebalanced",
+            "Scheduled",
+            "Batch",
+            "TaxReserve"
+          ]
+        },
+        "targetCurrency": {
+          "type": "string",
+          "enum": ["EUR", "USD", "GBP"]
+        },
+        "bic": {
+          "type": "string",
+          "maxLength": 16
+        },
+        "bankName": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "remittanceRef": {
+          "type": "string",
+          "maxLength": 140
+        },
+        "gatewayPayoutId": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "gatewayStatus": {
+          "type": "string",
+          "enum": ["submitted", "clearing", "settled", "failed", "cancelled"]
+        },
+        "gatewayRail": {
+          "type": "string",
+          "enum": ["sepa_instant", "sepa_credit", "swift"]
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "refCode",
+        "timestamp",
+        "railId",
+        "railLabel",
+        "recipient",
+        "destinationMasked",
+        "amountEur",
+        "sourceAmount",
+        "sourceAsset",
+        "feeEur",
+        "netEur",
+        "liveMode",
+        "status",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "StandingOrder": {
+      "title": "StandingOrder",
+      "description": "Scheduled recurring SEPA/SWIFT standing order with retry queue state.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "label": {
+          "type": "string",
+          "maxLength": 60
+        },
+        "recipient": {
+          "type": "string",
+          "maxLength": 100
+        },
+        "iban": {
+          "type": "string",
+          "maxLength": 48
+        },
+        "bic": {
+          "type": "string",
+          "maxLength": 16
+        },
+        "amountEur": {
+          "type": "number"
+        },
+        "frequency": {
+          "type": "string",
+          "enum": ["weekly", "biweekly", "monthly"]
+        },
+        "rail": {
+          "type": "string",
+          "enum": ["sepa_instant", "sepa_credit", "swift"]
+        },
+        "currency": {
+          "type": "string",
+          "enum": ["EUR", "USD", "GBP"]
+        },
+        "dayOfMonth": {
+          "type": "number"
+        },
+        "remittanceRef": {
+          "type": "string",
+          "maxLength": 140
+        },
+        "nextDueAt": {
+          "type": "number"
+        },
+        "enabled": {
+          "type": "boolean"
+        },
+        "lastRunAt": {
+          "type": "number"
+        },
+        "lastValidationStatus": {
+          "type": "string",
+          "enum": ["verified", "failed"]
+        },
+        "lastValidationNote": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "executionCount": {
+          "type": "number"
+        },
+        "retryCount": {
+          "type": "number"
+        },
+        "maxRetries": {
+          "type": "number"
+        },
+        "retryQueued": {
+          "type": "boolean"
+        },
+        "lastError": {
+          "type": "string",
+          "maxLength": 240
+        },
+        "nextRetryAt": {
+          "type": "number"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "label",
+        "recipient",
+        "iban",
+        "bic",
+        "amountEur",
+        "frequency",
+        "rail",
+        "currency",
+        "remittanceRef",
+        "nextDueAt",
+        "enabled",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "StandingOrderExecution": {
+      "title": "StandingOrderExecution",
+      "description": "Execution history record for standing order runs (masked destination only).",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "orderId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "orderLabel": {
+          "type": "string",
+          "maxLength": 60
+        },
+        "executedAt": {
+          "type": "number"
+        },
+        "rail": {
+          "type": "string",
+          "enum": ["sepa_instant", "sepa_credit", "swift"]
+        },
+        "recipient": {
+          "type": "string",
+          "maxLength": 100
+        },
+        "destinationMasked": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "amountEur": {
+          "type": "number"
+        },
+        "currency": {
+          "type": "string",
+          "enum": ["EUR", "USD", "GBP"]
+        },
+        "bic": {
+          "type": "string",
+          "maxLength": 16
+        },
+        "status": {
+          "type": "string",
+          "enum": ["succeeded", "validation_failed", "gateway_rejected", "skipped"]
+        },
+        "validationNote": {
+          "type": "string",
+          "maxLength": 240
+        },
+        "refCode": {
+          "type": "string",
+          "maxLength": 32
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "orderId",
+        "orderLabel",
+        "executedAt",
+        "rail",
+        "recipient",
+        "destinationMasked",
+        "amountEur",
+        "currency",
+        "bic",
+        "status",
+        "validationNote",
+        "createdAt"
+      ]
+    },
+    "FraudGuardAuditEvent": {
+      "title": "FraudGuardAuditEvent",
+      "description": "Immutable FraudGuard security audit event synced across devices.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "timestamp": {
+          "type": "number"
+        },
+        "ruleId": {
+          "type": "string",
+          "maxLength": 24,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "severity": {
+          "type": "string",
+          "enum": ["BLOCK", "LOCK", "THROTTLE"]
+        },
+        "action": {
+          "type": "string",
+          "maxLength": 100
+        },
+        "reason": {
+          "type": "string",
+          "maxLength": 240
+        },
+        "targetMasked": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "timestamp",
+        "ruleId",
+        "severity",
+        "action",
+        "reason",
+        "createdAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}/profile/{docId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Owner-private profile document (email and display name)."
+    },
+    "/users/{userId}/payouts/{payoutId}": {
+      "schema": { "$ref": "#/entities/PayoutRecord" },
+      "description": "Per-user synced payout ledger records."
+    },
+    "/users/{userId}/standingOrders/{orderId}": {
+      "schema": { "$ref": "#/entities/StandingOrder" },
+      "description": "Per-user synced recurring SEPA/SWIFT standing orders."
+    },
+    "/users/{userId}/executions/{execId}": {
+      "schema": { "$ref": "#/entities/StandingOrderExecution" },
+      "description": "Per-user append-only standing order execution history."
+    },
+    "/users/{userId}/auditEvents/{eventId}": {
+      "schema": { "$ref": "#/entities/FraudGuardAuditEvent" },
+      "description": "Per-user append-only FraudGuard audit log entries."
+    }
+  }
+}

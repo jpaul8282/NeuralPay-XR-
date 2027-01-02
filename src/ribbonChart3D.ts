@@ -53,13 +53,15 @@ export class RibbonChart3D {
   private activeTimeframe: '24H' | '7D' | '30D' = '7D';
   private activeMonteCarlo: MonteCarloResult | null = null;
   private mcBacktestEnabled = false;
+  private mcCompareLabel: string | null = null;
   private activeMeta: Array<{
     timeLabel: string;
     isBacktest: boolean;
     p10?: number;
     p90?: number;
+    compareP50?: number;
   }> = [];
-  private currentTheme: 'obsidian' | 'champagne' = 'obsidian';
+  private currentTheme: 'obsidian' | 'champagne' | 'daylight' = 'obsidian';
   private activeColor = new THREE.Color(ASSET_COLORS.BTC);
   private alertHit = false;
   private elapsed = 0;
@@ -301,8 +303,18 @@ export class RibbonChart3D {
     this.staticMats.push(this.scrubLineMat, scrubDotMat, tipMat);
   }
 
-  public setTheme(mode: 'obsidian' | 'champagne') {
+  public setTheme(mode: 'obsidian' | 'champagne' | 'daylight') {
     this.currentTheme = mode;
+    if (mode === 'daylight') {
+      this.plateMat.color.setHex(0xf8fafc);
+      this.plateMat.opacity = 0.92;
+      this.railMat.color.setHex(0x0284c7);
+      this.gridMat.color.setHex(0x94a3b8);
+      this.gridMat.opacity = 0.3;
+      this.scrubLineMat.color.setHex(0x0f172a);
+      this.lastScrubIdx = -1;
+      return;
+    }
     const isLight = mode === 'champagne';
     this.plateMat.color.setHex(isLight ? 0xf5efe3 : 0x0b1220);
     this.plateMat.opacity = isLight ? 0.88 : 0.78;
@@ -441,28 +453,43 @@ export class RibbonChart3D {
     this.dynamicMats.push(curtainMat);
   }
 
-  public setMonteCarloFan(mc: MonteCarloResult, showBacktest = true) {
+  public setMonteCarloFan(
+    mc: MonteCarloResult,
+    showBacktest = true,
+    compareSeries?: number[],
+    compareLabel?: string,
+  ) {
     this.clearDynamicRibbon();
     if (mc.p50Series.length < 2) return;
     this.activeMonteCarlo = mc;
     this.mcBacktestEnabled = showBacktest && mc.backtestSeries.length >= 2;
+    const hasCompare =
+      Array.isArray(compareSeries) && compareSeries.length === mc.p50Series.length;
+    this.mcCompareLabel = hasCompare ? compareLabel || 'Scenario B' : null;
     this.lastScrubIdx = -1;
 
     const goldHex = 0xd4af37;
     const bullHex = 0x10b981;
     const bearHex = 0xf43f5e;
     const backtestHex = 0x38bdf8;
+    const compareHex = 0x818cf8;
     this.activeColor.setHex(goldHex);
     const accentMat = this.accentBeam.material as THREE.MeshStandardMaterial;
     accentMat.color.setHex(goldHex);
     accentMat.emissive.setHex(goldHex);
 
-    const minVal = this.mcBacktestEnabled
-      ? Math.min(...mc.p10Series, ...mc.backtestSeries, mc.currentEur)
-      : Math.min(...mc.p10Series, mc.currentEur);
-    const maxVal = this.mcBacktestEnabled
-      ? Math.max(...mc.p90Series, ...mc.backtestSeries, mc.currentEur)
-      : Math.max(...mc.p90Series, mc.currentEur);
+    const mins = [...mc.p10Series, mc.currentEur];
+    const maxs = [...mc.p90Series, mc.currentEur];
+    if (this.mcBacktestEnabled) {
+      mins.push(...mc.backtestSeries);
+      maxs.push(...mc.backtestSeries);
+    }
+    if (hasCompare && compareSeries) {
+      mins.push(...compareSeries);
+      maxs.push(...compareSeries);
+    }
+    const minVal = Math.min(...mins);
+    const maxVal = Math.max(...maxs);
     const span = Math.max(maxVal - minVal, mc.currentEur * 0.05, 1);
     const baseY = -RIBBON_H * 0.5;
     const splitFrac = this.mcBacktestEnabled ? 0.35 : 0;
@@ -499,6 +526,7 @@ export class RibbonChart3D {
       isBacktest: boolean;
       p10?: number;
       p90?: number;
+      compareP50?: number;
     }> = [];
 
     if (this.mcBacktestEnabled) {
@@ -531,7 +559,7 @@ export class RibbonChart3D {
         new THREE.Vector3(splitX, RIBBON_H * 0.5, splitZ),
       ]);
       const divMat = new THREE.LineBasicMaterial({
-        color: this.currentTheme === 'champagne' ? 0x6f6252 : 0xe2e8f0,
+        color: this.currentTheme === 'obsidian' ? 0xe2e8f0 : this.currentTheme === 'daylight' ? 0x475569 : 0x6f6252,
         transparent: true,
         opacity: 0.65,
       });
@@ -546,6 +574,7 @@ export class RibbonChart3D {
     const pts10: THREE.Vector3[] = [];
     const pts50: THREE.Vector3[] = [];
     const pts90: THREE.Vector3[] = [];
+    const ptsCompare: THREE.Vector3[] = [];
     for (let i = 0; i < count; i++) {
       const localT = i / (count - 1);
       const frac = splitFrac + localT * (1 - splitFrac);
@@ -555,6 +584,11 @@ export class RibbonChart3D {
       pts10.push(pt10);
       pts50.push(pt50);
       pts90.push(pt90);
+      let cmpVal: number | undefined;
+      if (hasCompare && compareSeries) {
+        cmpVal = compareSeries[i];
+        ptsCompare.push(mapAtFrac(frac, cmpVal, 0.006));
+      }
 
       const day = Math.round(localT * mc.horizonDays);
       unifiedSeries.push(mc.p50Series[i]);
@@ -564,6 +598,7 @@ export class RibbonChart3D {
         isBacktest: false,
         p10: mc.p10Series[i],
         p90: mc.p90Series[i],
+        compareP50: cmpVal,
       });
     }
 
@@ -627,7 +662,7 @@ export class RibbonChart3D {
     const fanMat = new THREE.MeshBasicMaterial({
       vertexColors: true,
       transparent: true,
-      opacity: this.currentTheme === 'champagne' ? 0.28 : 0.24,
+      opacity: this.currentTheme === 'obsidian' ? 0.24 : 0.28,
       side: THREE.DoubleSide,
       depthWrite: false,
     });
@@ -641,6 +676,12 @@ export class RibbonChart3D {
     addCurveTube(curve90, bullHex, 0.0028);
     addCurveTube(curve50, goldHex, 0.0044);
     addCurveTube(curve10, bearHex, 0.0028);
+
+    // 3. Optional Scenario B comparison curve overlay (Indigo)
+    if (hasCompare && ptsCompare.length >= 2) {
+      const curveCompare = new THREE.CatmullRomCurve3(ptsCompare);
+      addCurveTube(curveCompare, compareHex, 0.0036);
+    }
   }
 
   public setBalances(balances: Balances, rates: FxRates) {
@@ -676,6 +717,8 @@ export class RibbonChart3D {
     isBacktest?: boolean;
     p10?: number;
     p90?: number;
+    compareP50?: number;
+    compareLabel?: string;
   } | null {
     if (this.activeSeries.length < 2 || this.activePoints.length < 2) return null;
     this._localHit.copy(worldPoint);
@@ -691,6 +734,7 @@ export class RibbonChart3D {
     let isBacktest = false;
     let p10: number | undefined;
     let p90: number | undefined;
+    let compareP50: number | undefined;
     let base = this.activeSeries[0] || price;
 
     if (this.activeMonteCarlo && this.activeMeta[idx]) {
@@ -699,6 +743,7 @@ export class RibbonChart3D {
       isBacktest = m.isBacktest;
       p10 = m.p10;
       p90 = m.p90;
+      compareP50 = m.compareP50;
       base = isBacktest ? this.activeMonteCarlo.backtestSeries[0] || price : this.activeMonteCarlo.currentEur || price;
     } else {
       const totalHours =
@@ -728,10 +773,19 @@ export class RibbonChart3D {
 
     if (idx !== this.lastScrubIdx) {
       this.lastScrubIdx = idx;
-      this.drawTooltipCanvas(price, pct, timeLabel, isBacktest, p10, p90);
+      this.drawTooltipCanvas(price, pct, timeLabel, isBacktest, p10, p90, compareP50);
     }
 
-    return {price, pctFromStart: pct, timeLabel, isBacktest, p10, p90};
+    return {
+      price,
+      pctFromStart: pct,
+      timeLabel,
+      isBacktest,
+      p10,
+      p90,
+      compareP50,
+      compareLabel: this.mcCompareLabel || undefined,
+    };
   }
 
   private drawTooltipCanvas(
@@ -741,19 +795,27 @@ export class RibbonChart3D {
     isBacktest = false,
     p10?: number,
     p90?: number,
+    compareP50?: number,
   ) {
     const ctx = this.tooltipCtx;
     const w = this.tooltipCanvas.width;
     const h = this.tooltipCanvas.height;
-    const isLight = this.currentTheme === 'champagne';
+    const isLight = this.currentTheme !== 'obsidian';
+    const isDaylight = this.currentTheme === 'daylight';
 
     ctx.clearRect(0, 0, w, h);
-    ctx.fillStyle = isLight ? 'rgba(255, 250, 240, 0.96)' : 'rgba(9, 15, 28, 0.95)';
-    ctx.strokeStyle = isBacktest
-      ? '#38bdf8'
+    ctx.fillStyle = isDaylight
+      ? 'rgba(255, 255, 255, 0.97)'
       : isLight
-        ? '#9a6b16'
-        : '#' + this.activeColor.getHexString();
+        ? 'rgba(255, 250, 240, 0.96)'
+        : 'rgba(9, 15, 28, 0.95)';
+    ctx.strokeStyle = isBacktest
+      ? '#0284c7'
+      : isDaylight
+        ? '#0284c7'
+        : isLight
+          ? '#9a6b16'
+          : '#' + this.activeColor.getHexString();
     ctx.lineWidth = 4;
 
     ctx.beginPath();
@@ -795,11 +857,22 @@ export class RibbonChart3D {
 
       ctx.fillStyle = isLight ? '#6f6252' : '#cbd5e1';
       ctx.font = 'bold 15px system-ui, -apple-system, sans-serif';
-      ctx.fillText(
-        `P10 €${Math.round(p10).toLocaleString('en-US')}   ·   P90 €${Math.round(p90).toLocaleString('en-US')}`,
-        18,
-        84,
-      );
+      if (typeof compareP50 === 'number') {
+        const diff = compareP50 - price;
+        const diffSign = diff >= 0 ? '+' : '';
+        ctx.fillStyle = '#818cf8';
+        ctx.fillText(
+          `vs B €${Math.round(compareP50).toLocaleString('en-US')} (${diffSign}€${Math.round(diff).toLocaleString('en-US')})`,
+          18,
+          84,
+        );
+      } else {
+        ctx.fillText(
+          `P10 €${Math.round(p10).toLocaleString('en-US')}   ·   P90 €${Math.round(p90).toLocaleString('en-US')}`,
+          18,
+          84,
+        );
+      }
     } else {
       const priceStr =
         this.activeAsset === 'USDC'

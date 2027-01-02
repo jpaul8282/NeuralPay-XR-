@@ -6,6 +6,7 @@ import type {
   FeeTierConfig,
   FeeTierId,
   FiatCurrency,
+  FraudGuardEvent,
   FxRates,
   LayoutMode,
   LinkedWallet,
@@ -16,6 +17,7 @@ import type {
   RailId,
   ScheduledPayment,
   ScheduleFrequency,
+  StandingOrderExecution,
   SweepRule,
   ThemeMode,
   TransferRecord,
@@ -145,6 +147,20 @@ export const RAILS: RailConfig[] = [
     accentColor: '#22d3ee',
     beaconIndex: 1,
   },
+  {
+    id: 'stripe_connect',
+    label: 'Stripe Connect (v2)',
+    shortLabel: 'STRIPE CONNECT',
+    destinationType: 'stripe',
+    sourceAsset: 'EUR',
+    targetCurrency: 'EUR',
+    feePercent: 0.015,
+    feeMinEur: 0.25,
+    feeMaxEur: 12.3,
+    eta: 'Instant · Direct Charge / Connect',
+    accentColor: '#635bff',
+    beaconIndex: 0,
+  },
 ];
 
 export function getRail(id: RailId): RailConfig {
@@ -187,6 +203,13 @@ export function computeQuote(
     const maxCap = rail.sourceAsset === 'EUR' ? tier.feeMaxEur : tier.feeMaxEur + 1.5;
     feeEur = Number(Math.min(maxCap, Math.max(tier.feeMinEur, rawFee)).toFixed(2));
     etaLabel = tier.eta;
+  } else if (rail.destinationType === 'stripe') {
+    // Mirrors the Stripe Connect sample capped application fee (123 minor units) + processing tier
+    effectiveFeePercent = rail.feePercent;
+    feeEur = Number(
+      Math.min(rail.feeMaxEur, Math.max(rail.feeMinEur, safeAmount * rail.feePercent)).toFixed(2),
+    );
+    etaLabel = rail.eta;
   } else {
     const net = getCryptoNetwork(cryptoNetworkId);
     networkFeeEur = net.estimatedFeeEur;
@@ -231,6 +254,8 @@ export interface PersistedState {
   autoRebalanceEnabled: boolean;
   autoRebalancePresetId: string;
   lastAutoRebalanceAt?: number;
+  stripeEmail: string;
+  stripeAccountId?: string;
   pinHash?: string;
   pinSalt?: string;
   priceAlerts: Record<Exclude<AssetSymbol, 'EUR'>, PriceAlertConfig>;
@@ -240,7 +265,9 @@ export interface PersistedState {
   linkedWallets: LinkedWallet[];
   sweepRules: SweepRule[];
   scheduledPayments: ScheduledPayment[];
+  standingOrderExecutions: StandingOrderExecution[];
   history: TransferRecord[];
+  auditLog: FraudGuardEvent[];
 }
 
 export interface SwapQuote {
@@ -333,10 +360,21 @@ export const FREQUENCY_LABELS: Record<ScheduleFrequency, string> = {
   monthly: 'Monthly',
 };
 
-export function advanceScheduleTimestamp(fromMs: number, freq: ScheduleFrequency): number {
+export function advanceScheduleTimestamp(
+  fromMs: number,
+  freq: ScheduleFrequency,
+  dayOfMonth?: number,
+): number {
   const dayMs = 24 * 60 * 60 * 1000;
   if (freq === 'weekly') return fromMs + 7 * dayMs;
   if (freq === 'biweekly') return fromMs + 14 * dayMs;
+  if (typeof dayOfMonth === 'number' && Number.isFinite(dayOfMonth)) {
+    const safeDay = Math.min(28, Math.max(1, Math.round(dayOfMonth)));
+    const next = new Date(fromMs);
+    next.setMonth(next.getMonth() + 1, safeDay);
+    next.setHours(9, 0, 0, 0);
+    return next.getTime();
+  }
   return fromMs + 30 * dayMs;
 }
 
@@ -347,8 +385,16 @@ export function computeDailyOutgoingEur(history: ReadonlyArray<TransferRecord>):
   let sum = 0;
   for (const tx of history) {
     if (tx.timestamp < cutoff) continue;
-    // Internal swaps & rebalances don't leave the vault; only outbound payouts count.
+    // Internal swaps, rebalances & incoming credits don't leave the vault; only outbound payouts count.
     if (tx.status === 'Swapped' || tx.status === 'Rebalanced') continue;
+    if (
+      tx.id.startsWith('tx-dep-') ||
+      tx.id.startsWith('tx-in-') ||
+      tx.railLabel.includes('DEPOSIT') ||
+      tx.railLabel.startsWith('IBAN IN')
+    ) {
+      continue;
+    }
     sum += tx.amountEur;
   }
   return Number(sum.toFixed(2));
@@ -363,9 +409,33 @@ const DEFAULT_SCHEDULED_PAYMENTS: ScheduledPayment[] = [
     bic: 'AGRIFRPPXXX',
     amountEur: 1250,
     frequency: 'monthly',
+    rail: 'sepa_instant',
+    currency: 'EUR',
+    dayOfMonth: 1,
     remittanceRef: 'PAYROLL-MONTHLY',
     nextDueAt: Date.now() - 1000 * 60 * 5, // Ready to test immediately
     enabled: true,
+    lastValidationStatus: 'verified',
+    lastValidationNote: 'ISO 13616 / 9362 OK',
+    executionCount: 0,
+  },
+  {
+    id: 'sched-swift-gb',
+    label: 'London Clearing',
+    recipient: 'Thames Clearing Ltd',
+    iban: 'GB29 NWBK 6016 1331 9268 19',
+    bic: 'NWBKGB2LXXX',
+    amountEur: 640,
+    frequency: 'monthly',
+    rail: 'swift',
+    currency: 'GBP',
+    dayOfMonth: 15,
+    remittanceRef: 'SWIFT-MONTHLY-GBP',
+    nextDueAt: Date.now() + 1000 * 60 * 60 * 24 * 12,
+    enabled: true,
+    lastValidationStatus: 'verified',
+    lastValidationNote: 'SWIFT BIC verified',
+    executionCount: 0,
   },
   {
     id: 'sched-invoice-nl',
@@ -375,9 +445,14 @@ const DEFAULT_SCHEDULED_PAYMENTS: ScheduledPayment[] = [
     bic: 'ABNANL2AXXX',
     amountEur: 480,
     frequency: 'biweekly',
+    rail: 'sepa_credit',
+    currency: 'EUR',
     remittanceRef: 'INV-RETAINER',
     nextDueAt: Date.now() + 1000 * 60 * 60 * 48,
     enabled: true,
+    lastValidationStatus: 'verified',
+    lastValidationNote: 'SEPA Credit ready',
+    executionCount: 0,
   },
 ];
 
@@ -459,6 +534,16 @@ const DEFAULT_DESTINATIONS: PayoutDestination[] = [
     countryOrNetwork: 'INTL · USD IBAN',
     bic: 'DEUTDEFFXXX',
   },
+  {
+    id: 'dest-stripe-joey',
+    label: 'Stripe Connect (Joey)',
+    type: 'stripe',
+    address: 'joeyaleskantelt1@gmail.com',
+    recipient: 'joeyaleskantelt1@gmail.com',
+    defaultRail: 'stripe_connect',
+    countryOrNetwork: 'Stripe Connect v2 · Global',
+    email: 'joeyaleskantelt1@gmail.com',
+  },
 ];
 
 const DEFAULT_WALLETS: LinkedWallet[] = [
@@ -537,7 +622,7 @@ const DEFAULT_HISTORY: TransferRecord[] = [
 export function loadState(): PersistedState {
   const defaultState = (): PersistedState => ({
     liveMode: false,
-    theme: 'obsidian',
+    theme: 'daylight',
     locale: 'en',
     layoutMode: 'deck',
     chartTimeframe: '7D',
@@ -548,6 +633,7 @@ export function loadState(): PersistedState {
     taxReserveEur: 2450,
     autoRebalanceEnabled: false,
     autoRebalancePresetId: REBALANCE_PRESETS[0].id,
+    stripeEmail: 'joeyaleskantelt1@gmail.com',
     priceAlerts: {
       BTC: {...DEFAULT_PRICE_ALERTS.BTC},
       ETH: {...DEFAULT_PRICE_ALERTS.ETH},
@@ -559,7 +645,9 @@ export function loadState(): PersistedState {
     linkedWallets: DEFAULT_WALLETS.map((w) => ({...w})),
     sweepRules: DEFAULT_SWEEP_RULES.map((s) => ({...s})),
     scheduledPayments: DEFAULT_SCHEDULED_PAYMENTS.map((s) => ({...s})),
+    standingOrderExecutions: [],
     history: DEFAULT_HISTORY.map((h) => ({...h})),
+    auditLog: [],
   });
   try {
     const raw = window.localStorage.getItem(STORAGE_KEY);
@@ -573,7 +661,8 @@ export function loadState(): PersistedState {
       ...r,
       autoTrigger: typeof r.autoTrigger === 'boolean' ? r.autoTrigger : true,
     }));
-    const theme: ThemeMode = parsed.theme === 'champagne' ? 'champagne' : 'obsidian';
+    const theme: ThemeMode =
+      parsed.theme === 'champagne' || parsed.theme === 'daylight' ? parsed.theme : 'obsidian';
     const locale: Locale = parsed.locale === 'nl' ? 'nl' : 'en';
     const layoutMode: LayoutMode = parsed.layoutMode === 'compact' ? 'compact' : 'deck';
     const chartTimeframe: ChartTimeframe =
@@ -616,6 +705,14 @@ export function loadState(): PersistedState {
         typeof parsed.lastAutoRebalanceAt === 'number'
           ? parsed.lastAutoRebalanceAt
           : undefined,
+      stripeEmail:
+        typeof parsed.stripeEmail === 'string' && parsed.stripeEmail.trim()
+          ? parsed.stripeEmail.trim()
+          : 'joeyaleskantelt1@gmail.com',
+      stripeAccountId:
+        typeof parsed.stripeAccountId === 'string' && /^acct_\w+$/.test(parsed.stripeAccountId)
+          ? parsed.stripeAccountId
+          : undefined,
       pinHash: typeof parsed.pinHash === 'string' ? parsed.pinHash : undefined,
       pinSalt: typeof parsed.pinSalt === 'string' ? parsed.pinSalt : undefined,
       priceAlerts: {
@@ -633,10 +730,17 @@ export function loadState(): PersistedState {
         USD: Number(parsed.treasuryBalances?.USD ?? DEFAULT_TREASURY_BALANCES.USD),
         GBP: Number(parsed.treasuryBalances?.GBP ?? DEFAULT_TREASURY_BALANCES.GBP),
       },
-      destinations:
-        Array.isArray(parsed.destinations) && parsed.destinations.length > 0
-          ? parsed.destinations
-          : DEFAULT_DESTINATIONS.map((d) => ({...d})),
+      destinations: (() => {
+        const list =
+          Array.isArray(parsed.destinations) && parsed.destinations.length > 0
+            ? [...parsed.destinations]
+            : DEFAULT_DESTINATIONS.map((d) => ({...d}));
+        if (!list.some((d) => d.type === 'stripe' || d.id === 'dest-stripe-joey')) {
+          const defaultStripe = DEFAULT_DESTINATIONS.find((d) => d.id === 'dest-stripe-joey');
+          if (defaultStripe) list.push({...defaultStripe});
+        }
+        return list;
+      })(),
       linkedWallets: Array.isArray(parsed.linkedWallets)
         ? parsed.linkedWallets
         : DEFAULT_WALLETS.map((w) => ({...w})),
@@ -644,9 +748,13 @@ export function loadState(): PersistedState {
       scheduledPayments: Array.isArray(parsed.scheduledPayments)
         ? parsed.scheduledPayments
         : DEFAULT_SCHEDULED_PAYMENTS.map((s) => ({...s})),
+      standingOrderExecutions: Array.isArray(parsed.standingOrderExecutions)
+        ? parsed.standingOrderExecutions.slice(0, 100)
+        : [],
       history: Array.isArray(parsed.history)
         ? parsed.history
         : DEFAULT_HISTORY.map((h) => ({...h})),
+      auditLog: Array.isArray(parsed.auditLog) ? parsed.auditLog.slice(0, 100) : [],
     };
   } catch {
     return defaultState();

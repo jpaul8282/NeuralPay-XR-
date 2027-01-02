@@ -117,9 +117,12 @@ export class ReceiptCard3D {
 
   public setTheme(theme: ThemeMode) {
     this.currentTheme = theme;
-    const isLight = theme === 'champagne';
-    this.frameMat.color.setHex(isLight ? 0xb08635 : 0xd4af37);
-    this.backMat.color.setHex(isLight ? 0xf3ead8 : 0x0f172a);
+    this.frameMat.color.setHex(
+      theme === 'daylight' ? 0x0284c7 : theme === 'champagne' ? 0xb08635 : 0xd4af37,
+    );
+    this.backMat.color.setHex(
+      theme === 'daylight' ? 0xe2e8f0 : theme === 'champagne' ? 0xf3ead8 : 0x0f172a,
+    );
     if (this.currentRecord) {
       this.redrawCanvas();
     }
@@ -148,14 +151,19 @@ export class ReceiptCard3D {
     const tx = this.currentRecord;
     if (!tx) return;
     const ctx = this.ctx;
+    const isDaylight = this.currentTheme === 'daylight';
     const isLight = this.currentTheme === 'champagne';
 
-    const bg = isLight ? '#fffbf3' : '#0d1526';
-    const ink = isLight ? '#1f1b16' : '#f8fafc';
-    const muted = isLight ? '#6e604f' : '#94a3b8';
-    const border = isLight ? 'rgba(138, 108, 62, 0.28)' : 'rgba(148, 163, 184, 0.22)';
-    const accent = isLight ? '#047857' : '#10b981';
-    const gold = isLight ? '#9a6b16' : '#d4af37';
+    const bg = isDaylight ? '#ffffff' : isLight ? '#fffbf3' : '#0d1526';
+    const ink = isDaylight ? '#0f172a' : isLight ? '#1f1b16' : '#f8fafc';
+    const muted = isDaylight ? '#64748b' : isLight ? '#6e604f' : '#94a3b8';
+    const border = isDaylight
+      ? 'rgba(15, 23, 42, 0.16)'
+      : isLight
+        ? 'rgba(138, 108, 62, 0.28)'
+        : 'rgba(148, 163, 184, 0.22)';
+    const accent = isDaylight ? '#059669' : isLight ? '#047857' : '#10b981';
+    const gold = isDaylight ? '#0284c7' : isLight ? '#9a6b16' : '#d4af37';
 
     ctx.fillStyle = bg;
     ctx.fillRect(0, 0, TEX_W, TEX_H);

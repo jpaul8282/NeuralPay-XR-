@@ -2,17 +2,30 @@
 <html lang="en">
   <head>
     <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
     <title>NeuralPay XR — Crypto &amp; IBAN Payout Hub</title>
     <meta name="description" content="Spatial banking and neural trading payout terminal for low-fee cryptocurrency transactions and validated SEPA/SWIFT IBAN transfers." />
     <meta property="og:title" content="NeuralPay XR — Crypto &amp; IBAN Payout Hub" />
     <meta property="og:description" content="Spatial banking and neural trading payout terminal for low-fee cryptocurrency transactions and validated SEPA/SWIFT IBAN transfers." />
     <meta property="og:type" content="website" />
     <meta name="twitter:card" content="summary_large_image" />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet" />
     <link rel="stylesheet" href="/src/index.css" />
+    <script src="https://js.stripe.com/dahlia/stripe.js"></script>
   </head>
   <body>
     <div id="root"></div>
+    <div id="checkout-form-overlay" hidden role="dialog" aria-modal="true" aria-labelledby="checkout-form-title">
+      <div id="checkout-form-dialog">
+        <div id="checkout-form-header">
+          <span id="checkout-form-title">Checkout</span>
+          <button id="checkout-form-close" type="button" aria-label="Close checkout">×</button>
+        </div>
+        <div id="checkout-form"></div>
+      </div>
+    </div>
     <script type="module" src="/src/index.ts"></script>
   </body>
 </html>

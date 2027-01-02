@@ -1,0 +1,288 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // ---- Shared Hardened Primitives ----
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isVerified() && request.auth.uid == userId;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isOptString(data, field, maxLen) {
+      return !(field in data) || (data[field] is string && data[field].size() <= maxLen);
+    }
+
+    function isOptNumber(data, field) {
+      return !(field in data) || (data[field] is number && data[field] >= 0);
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    // ---- Validation Blueprints ----
+    function isValidUserProfile(data, userId) {
+      return data.keys().hasAll(['ownerId', 'email', 'displayName', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'email', 'displayName', 'createdAt', 'updatedAt'])
+        && data.ownerId is string && data.ownerId == userId && data.ownerId == request.auth.uid
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 200
+        && data.displayName is string && data.displayName.size() <= 120
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidPayoutRecord(data, userId) {
+      return data.keys().hasAll([
+          'ownerId', 'refCode', 'timestamp', 'railId', 'railLabel',
+          'recipient', 'destinationMasked', 'amountEur', 'sourceAmount',
+          'sourceAsset', 'feeEur', 'netEur', 'liveMode', 'status',
+          'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'refCode', 'timestamp', 'railId', 'railLabel',
+          'recipient', 'destinationMasked', 'amountEur', 'sourceAmount',
+          'sourceAsset', 'feeEur', 'netEur', 'liveMode', 'status',
+          'targetCurrency', 'bic', 'bankName', 'remittanceRef',
+          'gatewayPayoutId', 'gatewayStatus', 'gatewayRail',
+          'createdAt', 'updatedAt'
+        ])
+        && data.ownerId is string && data.ownerId == userId && data.ownerId == request.auth.uid
+        && data.refCode is string && data.refCode.size() >= 1 && data.refCode.size() <= 32
+        && data.refCode.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.timestamp is number && data.timestamp > 0
+        && data.railId is string && data.railId.size() >= 1 && data.railId.size() <= 32
+        && data.railLabel is string && data.railLabel.size() >= 1 && data.railLabel.size() <= 48
+        && data.recipient is string && data.recipient.size() >= 1 && data.recipient.size() <= 100
+        && data.destinationMasked is string && data.destinationMasked.size() <= 64
+        && data.amountEur is number && data.amountEur >= 0 && data.amountEur <= 10000000
+        && data.sourceAmount is number && data.sourceAmount >= 0
+        && data.sourceAsset in ['EUR', 'USDC', 'BTC', 'ETH']
+        && data.feeEur is number && data.feeEur >= 0 && data.feeEur <= 100000
+        && data.netEur is number && data.netEur >= 0 && data.netEur <= 10000000
+        && data.liveMode is bool
+        && data.status in [
+          'Settled', 'Authorized', 'Queued', 'Swept', 'Swapped',
+          'Rebalanced', 'Scheduled', 'Batch', 'TaxReserve'
+        ]
+        && (!('targetCurrency' in data) || data.targetCurrency in ['EUR', 'USD', 'GBP'])
+        && isOptString(data, 'bic', 16)
+        && isOptString(data, 'bankName', 80)
+        && isOptString(data, 'remittanceRef', 140)
+        && isOptString(data, 'gatewayPayoutId', 80)
+        && (!('gatewayStatus' in data) || data.gatewayStatus in ['submitted', 'clearing', 'settled', 'failed', 'cancelled'])
+        && (!('gatewayRail' in data) || data.gatewayRail in ['sepa_instant', 'sepa_credit', 'swift'])
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidStandingOrder(data, userId) {
+      return data.keys().hasAll([
+          'ownerId', 'label', 'recipient', 'iban', 'bic', 'amountEur',
+          'frequency', 'rail', 'currency', 'remittanceRef', 'nextDueAt',
+          'enabled', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'label', 'recipient', 'iban', 'bic', 'amountEur',
+          'frequency', 'rail', 'currency', 'dayOfMonth', 'remittanceRef',
+          'nextDueAt', 'enabled', 'lastRunAt', 'lastValidationStatus',
+          'lastValidationNote', 'executionCount', 'retryCount', 'maxRetries',
+          'retryQueued', 'lastError', 'nextRetryAt', 'createdAt', 'updatedAt'
+        ])
+        && data.ownerId is string && data.ownerId == userId && data.ownerId == request.auth.uid
+        && data.label is string && data.label.size() >= 1 && data.label.size() <= 60
+        && data.recipient is string && data.recipient.size() >= 1 && data.recipient.size() <= 100
+        && data.iban is string && data.iban.size() >= 10 && data.iban.size() <= 48
+        && data.bic is string && data.bic.size() >= 8 && data.bic.size() <= 16
+        && data.amountEur is number && data.amountEur >= 1 && data.amountEur <= 100000
+        && data.frequency in ['weekly', 'biweekly', 'monthly']
+        && data.rail in ['sepa_instant', 'sepa_credit', 'swift']
+        && data.currency in ['EUR', 'USD', 'GBP']
+        && (!('dayOfMonth' in data) || (data.dayOfMonth is number && data.dayOfMonth >= 1 && data.dayOfMonth <= 28))
+        && data.remittanceRef is string && data.remittanceRef.size() <= 140
+        && data.nextDueAt is number && data.nextDueAt > 0
+        && data.enabled is bool
+        && isOptNumber(data, 'lastRunAt')
+        && (!('lastValidationStatus' in data) || data.lastValidationStatus in ['verified', 'failed'])
+        && isOptString(data, 'lastValidationNote', 200)
+        && (!('executionCount' in data) || (data.executionCount is number && data.executionCount >= 0 && data.executionCount <= 100000))
+        && (!('retryCount' in data) || (data.retryCount is number && data.retryCount >= 0 && data.retryCount <= 20))
+        && (!('maxRetries' in data) || (data.maxRetries is number && data.maxRetries >= 1 && data.maxRetries <= 10))
+        && (!('retryQueued' in data) || data.retryQueued is bool)
+        && isOptString(data, 'lastError', 240)
+        && isOptNumber(data, 'nextRetryAt')
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidExecution(data, userId) {
+      return data.keys().hasAll([
+          'ownerId', 'orderId', 'orderLabel', 'executedAt', 'rail',
+          'recipient', 'destinationMasked', 'amountEur', 'currency',
+          'bic', 'status', 'validationNote', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'orderId', 'orderLabel', 'executedAt', 'rail',
+          'recipient', 'destinationMasked', 'amountEur', 'currency',
+          'bic', 'status', 'validationNote', 'refCode', 'createdAt'
+        ])
+        && data.ownerId is string && data.ownerId == userId && data.ownerId == request.auth.uid
+        && isValidId(data.orderId)
+        && data.orderLabel is string && data.orderLabel.size() <= 60
+        && data.executedAt is number && data.executedAt > 0
+        && data.rail in ['sepa_instant', 'sepa_credit', 'swift']
+        && data.recipient is string && data.recipient.size() <= 100
+        && data.destinationMasked is string && data.destinationMasked.size() <= 64
+        && data.amountEur is number && data.amountEur >= 0 && data.amountEur <= 1000000
+        && data.currency in ['EUR', 'USD', 'GBP']
+        && data.bic is string && data.bic.size() <= 16
+        && data.status in ['succeeded', 'validation_failed', 'gateway_rejected', 'skipped']
+        && data.validationNote is string && data.validationNote.size() <= 240
+        && isOptString(data, 'refCode', 32)
+        && data.createdAt is timestamp;
+    }
+
+    function isValidAuditEvent(data, userId) {
+      return data.keys().hasAll([
+          'ownerId', 'timestamp', 'ruleId', 'severity', 'action', 'reason', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'timestamp', 'ruleId', 'severity', 'action', 'reason', 'targetMasked', 'createdAt'
+        ])
+        && data.ownerId is string && data.ownerId == userId && data.ownerId == request.auth.uid
+        && data.timestamp is number && data.timestamp > 0
+        && data.ruleId is string && data.ruleId.size() >= 1 && data.ruleId.size() <= 24
+        && data.ruleId.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.severity in ['BLOCK', 'LOCK', 'THROTTLE']
+        && data.action is string && data.action.size() >= 1 && data.action.size() <= 100
+        && data.reason is string && data.reason.size() >= 1 && data.reason.size() <= 240
+        && isOptString(data, 'targetMasked', 80)
+        && data.createdAt is timestamp;
+    }
+
+    // ---- Per-User Private Profile (PII Isolation) ----
+    match /users/{userId}/profile/{docId} {
+      allow get: if isOwner(userId) && isValidId(userId) && docId == 'info';
+      allow create: if isOwner(userId)
+        && isValidId(userId)
+        && docId == 'info'
+        && isValidUserProfile(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isOwner(userId)
+        && isValidId(userId)
+        && docId == 'info'
+        && isValidUserProfile(incoming(), userId)
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['email', 'displayName', 'updatedAt']);
+      allow delete: if false;
+    }
+
+    // ---- Per-User Synced Payout Ledger ----
+    match /users/{userId}/payouts/{payoutId} {
+      allow get: if isOwner(userId) && isValidId(userId) && isValidId(payoutId);
+      allow list: if isOwner(userId) && resource.data.ownerId == request.auth.uid;
+      allow create: if isOwner(userId)
+        && isValidId(userId)
+        && isValidId(payoutId)
+        && isValidPayoutRecord(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isOwner(userId)
+        && isValidId(userId)
+        && isValidId(payoutId)
+        && isValidPayoutRecord(incoming(), userId)
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().refCode == existing().refCode
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'gatewayPayoutId', 'gatewayStatus', 'gatewayRail', 'status', 'updatedAt'
+        ]);
+      allow delete: if isOwner(userId) && isValidId(userId) && isValidId(payoutId);
+    }
+
+    // ---- Per-User Standing Orders (Edit + Retry Queue) ----
+    match /users/{userId}/standingOrders/{orderId} {
+      allow get: if isOwner(userId) && isValidId(userId) && isValidId(orderId);
+      allow list: if isOwner(userId) && resource.data.ownerId == request.auth.uid;
+      allow create: if isOwner(userId)
+        && isValidId(userId)
+        && isValidId(orderId)
+        && isValidStandingOrder(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isOwner(userId)
+        && isValidId(userId)
+        && isValidId(orderId)
+        && isValidStandingOrder(incoming(), userId)
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          // Action: Edit order details
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'label', 'recipient', 'iban', 'bic', 'amountEur', 'frequency',
+            'rail', 'currency', 'dayOfMonth', 'remittanceRef', 'nextDueAt',
+            'enabled', 'lastValidationStatus', 'lastValidationNote',
+            'retryCount', 'maxRetries', 'retryQueued', 'lastError',
+            'nextRetryAt', 'updatedAt'
+          ]) ||
+          // Action: Record execution or retry state transition
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'lastRunAt', 'nextDueAt', 'lastValidationStatus', 'lastValidationNote',
+            'executionCount', 'retryCount', 'retryQueued', 'lastError',
+            'nextRetryAt', 'bic', 'updatedAt'
+          ])
+        );
+      allow delete: if isOwner(userId) && isValidId(userId) && isValidId(orderId);
+    }
+
+    // ---- Per-User Standing Order Executions (Append-Only) ----
+    match /users/{userId}/executions/{execId} {
+      allow get: if isOwner(userId) && isValidId(userId) && isValidId(execId);
+      allow list: if isOwner(userId) && resource.data.ownerId == request.auth.uid;
+      allow create: if isOwner(userId)
+        && isValidId(userId)
+        && isValidId(execId)
+        && isValidExecution(incoming(), userId)
+        && incoming().createdAt == request.time;
+      allow update: if false;
+      allow delete: if isOwner(userId) && isValidId(userId) && isValidId(execId);
+    }
+
+    // ---- Per-User FraudGuard Audit Log (Append-Only) ----
+    match /users/{userId}/auditEvents/{eventId} {
+      allow get: if isOwner(userId) && isValidId(userId) && isValidId(eventId);
+      allow list: if isOwner(userId) && resource.data.ownerId == request.auth.uid;
+      allow create: if isOwner(userId)
+        && isValidId(userId)
+        && isValidId(eventId)
+        && isValidAuditEvent(incoming(), userId)
+        && incoming().createdAt == request.time;
+      allow update: if false;
+      allow delete: if isOwner(userId) && isValidId(userId) && isValidId(eventId);
+    }
+  }
+}
